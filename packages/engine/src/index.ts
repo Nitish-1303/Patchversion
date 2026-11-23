@@ -218,3 +218,4 @@ export {
   QuotaExceededError,
   MONTHLY_PR_QUOTA_BY_PLAN,
 } from './billing/quota';
+export { PatchPrConflictError } from './jobs/delivery-errors';

@@ -36,6 +36,7 @@ import {
   isOAuthStateExpired,
   oauthStateExpiresAt,
 } from '../github/oauth-security';
+import { PatchPrConflictError } from '../jobs/delivery-errors';
 
 export interface PostgresStoreConfig {
   connectionString?: string;
@@ -1699,6 +1700,21 @@ export class PostgresStore implements IPersistenceStore {
         };
       }
 
+      // Sibling patch on the same finding already has a PR — refuse second persist.
+      const findingPr = await client.query(
+        'SELECT id, patch_id FROM pull_requests WHERE tenant_id = $1 AND finding_id = $2',
+        [tenantId, data.findingId],
+      );
+      if (findingPr.rows.length > 0 && findingPr.rows[0].patch_id !== data.patchId) {
+        await client.query('ROLLBACK');
+        throw new PatchPrConflictError({
+          findingId: data.findingId,
+          requestedPatchId: data.patchId,
+          existingPatchId: findingPr.rows[0].patch_id,
+          existingPullRequestId: findingPr.rows[0].id,
+        });
+      }
+
       const appRes = await client.query('SELECT * FROM approvals WHERE id = $1 AND tenant_id = $2 FOR UPDATE', [data.approvalId, tenantId]);
       const approval = appRes.rows[0];
       if (!approval) throw new Error(`Approval ${data.approvalId} not found for tenant ${tenantId}`);
@@ -1940,12 +1956,48 @@ export class PostgresStore implements IPersistenceStore {
     const client = await this.pool.connect();
     try {
       await client.query('BEGIN');
-      // Fast idempotency: check if PR exists
+      // Fast idempotency: check if PR exists for this patch
       const prRes = await client.query(
         'SELECT id FROM pull_requests WHERE tenant_id = $1 AND patch_id = $2',
         [tenantId, patchId],
       );
       if (prRes.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+
+      const patchRes = await client.query<{ finding_id: string }>(
+        'SELECT finding_id FROM patches WHERE tenant_id = $1 AND id = $2',
+        [tenantId, patchId],
+      );
+      const findingId = patchRes.rows[0]?.finding_id;
+      if (!findingId) {
+        await client.query('ROLLBACK');
+        throw new Error(`Patch ${patchId} not found for tenant ${tenantId}`);
+      }
+
+      // Finding already has any PR (including sibling patch) — refuse claim.
+      const findingPrRes = await client.query(
+        'SELECT id FROM pull_requests WHERE tenant_id = $1 AND finding_id = $2',
+        [tenantId, findingId],
+      );
+      if (findingPrRes.rows.length > 0) {
+        await client.query('ROLLBACK');
+        return false;
+      }
+
+      // Sibling patch on the same finding already holds an active claim — refuse.
+      const siblingClaimRes = await client.query(
+        `SELECT dc.patch_id FROM delivery_claims dc
+         INNER JOIN patches p ON p.id = dc.patch_id
+         WHERE dc.tenant_id = $1
+           AND p.finding_id = $2
+           AND dc.patch_id <> $3
+           AND dc.status = 'active'
+           AND dc.expires_at > NOW()`,
+        [tenantId, findingId, patchId],
+      );
+      if (siblingClaimRes.rows.length > 0) {
         await client.query('ROLLBACK');
         return false;
       }

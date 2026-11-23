@@ -29,6 +29,7 @@ import {
 } from '../github/oauth-security';
 import { IPersistenceStore } from './store-interface';
 import { parseRequiredTenantId } from '../sandbox/execution-provider';
+import { PatchPrConflictError } from '../jobs/delivery-errors';
 
 export interface DatabaseSchema {
   schemaVersion: number;
@@ -1118,6 +1119,17 @@ export class PatchversionDatabase implements IPersistenceStore {
       return existing;
     }
 
+    // Finding may already have a PR from a sibling patch — never persist a second one.
+    const findingExisting = this.getPullRequestByFinding(tenantId, data.findingId);
+    if (findingExisting && findingExisting.patchId !== data.patchId) {
+      throw new PatchPrConflictError({
+        findingId: data.findingId,
+        requestedPatchId: data.patchId,
+        existingPatchId: findingExisting.patchId,
+        existingPullRequestId: findingExisting.id,
+      });
+    }
+
     if (approval.status !== 'active') {
       throw new Error(`Approval ${approval.id} is not active (current status: ${approval.status})`);
     }
@@ -1435,11 +1447,28 @@ export class PatchversionDatabase implements IPersistenceStore {
       return false;
     }
 
+    // Finding already has a PR (possibly from a sibling patch) — refuse claim.
+    const findingPr = this.getPullRequestByFinding(tenantId, patch.findingId);
+    if (findingPr) {
+      return false;
+    }
+
     const now = Date.now();
     const existingClaim = this.data.deliveryClaims[patchId];
     if (existingClaim && existingClaim.status === 'active') {
       const expiresAt = new Date(existingClaim.expiresAt).getTime();
       if (expiresAt > now) {
+        return false;
+      }
+    }
+
+    // Sibling patch on the same finding already holds an active claim — refuse.
+    for (const claim of Object.values(this.data.deliveryClaims)) {
+      if (claim.patchId === patchId) continue;
+      if (claim.tenantId !== tenantId || claim.status !== 'active') continue;
+      if (new Date(claim.expiresAt).getTime() <= now) continue;
+      const otherPatch = this.getPatch(tenantId, claim.patchId);
+      if (otherPatch && otherPatch.findingId === patch.findingId) {
         return false;
       }
     }

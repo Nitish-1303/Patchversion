@@ -47,6 +47,9 @@ import {
   QuotaExceededError,
   startOfUtcMonth,
 } from '../billing/quota';
+import { PatchPrConflictError } from './delivery-errors';
+
+export { PatchPrConflictError } from './delivery-errors';
 
 export interface IRunner {
   proveLoop(repoPath: string, change: ChangeRecord, impact: ImpactAnalysis, fixDiff: string): Promise<ProveResult>;
@@ -454,18 +457,47 @@ export class WorkflowOrchestrator {
       throw new Error('Unauthorized: user cannot deliver PR for tenant');
     }
 
-    const inFlightKey = `${tenantId}:${patchId}`;
-    if (this.inFlightDeliveries.has(inFlightKey)) {
-      throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
-    }
-
     const patch = await this.db.getPatch(tenantId, patchId);
     if (!patch) throw new Error(`Patch ${patchId} not found`);
 
-    // Idempotency check: don't create duplicate PRs if already delivered
+    // Idempotency: return existing PR only for THIS patchId. A sibling patch on
+    // the same finding must not receive another patch's PR as a success result.
     const existingPr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
     if (existingPr) {
-      return existingPr;
+      if (existingPr.patchId === patchId) {
+        return existingPr;
+      }
+      throw new PatchPrConflictError({
+        findingId: patch.findingId,
+        requestedPatchId: patchId,
+        existingPatchId: existingPr.patchId,
+        existingPullRequestId: existingPr.id,
+      });
+    }
+
+    // Single-process serialization: patch key + finding key so sibling patches
+    // cannot both enter delivery before either PR is persisted.
+    const patchInFlightKey = `${tenantId}:patch:${patchId}`;
+    const findingInFlightKey = `${tenantId}:finding:${patch.findingId}`;
+    if (this.inFlightDeliveries.has(patchInFlightKey)) {
+      throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
+    }
+    if (this.inFlightDeliveries.has(findingInFlightKey)) {
+      const inFlightPr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
+      if (inFlightPr) {
+        if (inFlightPr.patchId === patchId) {
+          return inFlightPr;
+        }
+        throw new PatchPrConflictError({
+          findingId: patch.findingId,
+          requestedPatchId: patchId,
+          existingPatchId: inFlightPr.patchId,
+          existingPullRequestId: inFlightPr.id,
+        });
+      }
+      throw new Error(
+        `Pull request delivery is already in progress for finding ${patch.findingId}`,
+      );
     }
 
     if (!patch.diffContent || !patch.diffContent.trim()) {
@@ -489,10 +521,21 @@ export class WorkflowOrchestrator {
     const claimed = await this.db.claimDelivery(tenantId, patchId, this.workerId);
     if (!claimed) {
       const racePr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
-      if (racePr) return racePr;
+      if (racePr) {
+        if (racePr.patchId === patchId) {
+          return racePr;
+        }
+        throw new PatchPrConflictError({
+          findingId: patch.findingId,
+          requestedPatchId: patchId,
+          existingPatchId: racePr.patchId,
+          existingPullRequestId: racePr.id,
+        });
+      }
       throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
     }
-    this.inFlightDeliveries.add(inFlightKey);
+    this.inFlightDeliveries.add(patchInFlightKey);
+    this.inFlightDeliveries.add(findingInFlightKey);
     let success = false;
 
     try {
@@ -606,6 +649,22 @@ export class WorkflowOrchestrator {
         }
       }
 
+      // Last-chance finding gate: sibling may have finished while we were on GitHub.
+      // (May leave an orphan GitHub PR/branch if we already opened one — documented residual.)
+      const preSavePr = await this.db.getPullRequestByFinding(tenantId, finding.id);
+      if (preSavePr) {
+        if (preSavePr.patchId === patchId) {
+          success = true;
+          return preSavePr;
+        }
+        throw new PatchPrConflictError({
+          findingId: finding.id,
+          requestedPatchId: patchId,
+          existingPatchId: preSavePr.patchId,
+          existingPullRequestId: preSavePr.id,
+        });
+      }
+
       // Save persistent Pull Request record idempotently without duplicate approval consumption
       const prRecord = await this.db.savePullRequest(tenantId, {
         repositoryId: repo.id,
@@ -624,7 +683,8 @@ export class WorkflowOrchestrator {
       success = true;
       return prRecord;
     } finally {
-      this.inFlightDeliveries.delete(inFlightKey);
+      this.inFlightDeliveries.delete(patchInFlightKey);
+      this.inFlightDeliveries.delete(findingInFlightKey);
       await this.db.releaseDeliveryClaim(tenantId, patchId, success ? 'completed' : 'released');
     }
   }
