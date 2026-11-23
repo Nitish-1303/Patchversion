@@ -194,11 +194,15 @@ describe('RBAC, Mutation Authorization and Rate Limiting Verification', () => {
     test('permits admin and owner past RBAC check', async () => {
       const reqAdmin = createAuthedReq('/api/pull-requests', 'POST', adminTokenA, { patchId: 'non_existent' });
       const resAdmin = await pullRequestsPost(reqAdmin);
-      expect(resAdmin.status).toBe(400); // 400 from orchestrator, NOT 403
+      expect(resAdmin.status).toBe(404); // tenant-scoped patch miss, NOT 403
+      const adminBody = await resAdmin.json();
+      expect(adminBody.code).toBe('PATCH_NOT_FOUND');
 
       const reqOwner = createAuthedReq('/api/pull-requests', 'POST', ownerTokenA, { patchId: 'non_existent' });
       const resOwner = await pullRequestsPost(reqOwner);
-      expect(resOwner.status).toBe(400); // 400 from orchestrator, NOT 403
+      expect(resOwner.status).toBe(404); // tenant-scoped patch miss, NOT 403
+      const ownerBody = await resOwner.json();
+      expect(ownerBody.code).toBe('PATCH_NOT_FOUND');
     });
   });
 
