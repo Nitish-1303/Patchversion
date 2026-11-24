@@ -16,6 +16,31 @@ export { classifyChange } from './break-detector/classifier';
 export { SandboxRunner, normalizeRepoRelativePath } from './sandbox/runner';
 export { FixGenerator } from './fix-generator/generator';
 export { PRBot } from './pr-bot/bot';
+export {
+  generatePrIdentityMarker,
+  parsePrIdentityMarkers,
+  embedPrIdentityMarker,
+  verifyCandidatePrIdentity,
+  selectAdoptablePr,
+  PrIdentityMismatchError,
+} from './pr-bot/identity-marker';
+export type {
+  PrIdentityMarkerParts,
+  PrIdentityFailureReason,
+  PrIdentityVerificationInput,
+  PrIdentityVerificationResult,
+} from './pr-bot/identity-marker';
+export {
+  GitHubPullRequestLookupError,
+  parseGitHubNextLink,
+  PULL_REQUEST_LOOKUP_MAX_PAGES,
+  PULL_REQUEST_LOOKUP_PER_PAGE,
+} from './github/client';
+export type {
+  PullRequestLookupResult,
+  PullRequestLookupFailureReason,
+  CreatePullRequestIdentityContext,
+} from './github/client';
 export { PatchversionDatabase } from './db/database';
 export { PostgresStore } from './db/postgres-store';
 export type { IPersistenceStore } from './db/store-interface';
@@ -215,7 +240,25 @@ export {
   assertMonthlyPrQuotaAvailable,
   monthlyPrQuotaForPlan,
   startOfUtcMonth,
+  nextUtcMonthStart,
+  resolvePullRequestBillingPeriodStart,
+  classifyDeliveryQuotaEligibility,
+  verifyPostClaimQuotaAuthorization,
   QuotaExceededError,
   MONTHLY_PR_QUOTA_BY_PLAN,
+  type TenantPlan,
+  type MonthlyQuotaUsage,
+  type ActivePatchQuotaReservation,
+  type DeliveryClaimSnapshot,
+  type DeliveryOperationQuotaSnapshot,
+  type DeliveryQuotaEligibility,
+  type DeliveryQuotaState,
+  type ClassifyDeliveryQuotaEligibilityInput,
+  type PostClaimAuthorizationContext,
+  type DeliveryAuthorizationOutcome,
 } from './billing/quota';
-export { PatchPrConflictError } from './jobs/delivery-errors';
+export {
+  PatchPrConflictError,
+  DeliveryReservationInvariantError,
+  type DeliveryReservationInvariantReason,
+} from './jobs/delivery-errors';

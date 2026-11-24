@@ -29,7 +29,59 @@ import {
 } from '../github/oauth-security';
 import { IPersistenceStore } from './store-interface';
 import { parseRequiredTenantId } from '../sandbox/execution-provider';
-import { PatchPrConflictError } from '../jobs/delivery-errors';
+import {
+  JOB_LEASE_TIMEOUT_MS,
+  JobLeaseError,
+  JobTransitionError,
+  assertValidJobWorkerId,
+  calculateJobRetryDelayMs,
+  compareJobsForClaim,
+} from './job-queue';
+import {
+  PatchPrConflictError,
+  DeliveryReservationInvariantError,
+} from '../jobs/delivery-errors';
+import {
+  QuotaExceededError,
+  monthlyPrQuotaForPlan,
+  startOfUtcMonth,
+  nextUtcMonthStart,
+  resolvePullRequestBillingPeriodStart,
+  classifyDeliveryQuotaEligibility,
+  type ActivePatchQuotaReservation,
+  type DeliveryQuotaState,
+  type MonthlyQuotaUsage,
+  type TenantPlan,
+} from '../billing/quota';
+import type { DeliveryOperationRecord } from '@patchversion/shared';
+import {
+  AcquireDeliveryOperationLeaseInput,
+  BeginCreatingPrPhaseInput,
+  BeginCreatingPrPhaseResult,
+  CREATING_PR_ELIGIBLE_STATUSES,
+  DeliveryOperationConflictError,
+  DeliveryOperationLeaseError,
+  DeliveryOperationTransitionError,
+  EnsureDeliveryOperationInput,
+  TransitionDeliveryOperationInput,
+  assertValidDeliveryOperationTransition,
+  defaultDeliveryOperationRecord,
+  isDeliveryOperationRecoverable,
+  isTerminalDeliveryOperationStatus,
+  shouldRetainQuotaAgainstDeliveryOperation,
+} from './delivery-operation';
+
+export interface PrQuotaReservationRecord {
+  id: string;
+  tenantId: string;
+  patchId: string;
+  periodStart: string;
+  status: 'reserved' | 'committed' | 'released';
+  workerId: string;
+  createdAt: string;
+  expiresAt: string;
+  committedAt?: string;
+}
 
 export interface DatabaseSchema {
   schemaVersion: number;
@@ -50,6 +102,9 @@ export interface DatabaseSchema {
   onboardingStates?: Record<string, InstallationOnboardingState>;
   oauthStates?: Record<string, OAuthStateRecord>;
   deliveryClaims?: Record<string, DeliveryClaimRecord>;
+  prQuotaReservations?: Record<string, PrQuotaReservationRecord>;
+  /** Keyed by patchId (tenant-scoped via record.tenantId). */
+  deliveryOperations?: Record<string, DeliveryOperationRecord>;
   scanResults?: Record<string, RepositoryScanResult>;
 }
 
@@ -116,6 +171,7 @@ export class PatchversionDatabase implements IPersistenceStore {
       onboardingStates: {},
       oauthStates: {},
       deliveryClaims: {},
+      deliveryOperations: {},
       scanResults: {},
     };
     this.persist(initial);
@@ -144,6 +200,10 @@ export class PatchversionDatabase implements IPersistenceStore {
       schema.deliveryClaims = {};
       dirty = true;
     }
+    if (!schema.deliveryOperations) {
+      schema.deliveryOperations = {};
+      dirty = true;
+    }
     if (!schema.scanResults) {
       schema.scanResults = {};
       dirty = true;
@@ -161,9 +221,20 @@ export class PatchversionDatabase implements IPersistenceStore {
   /** Atomic persistent write with write-ahead temp file and flush. */
   private persist(data: DatabaseSchema): void {
     const tmpPath = `${this.dbPath}.${crypto.randomUUID()}.tmp`;
-    const serialized = JSON.stringify(data, null, 2);
-    fs.writeFileSync(tmpPath, serialized, 'utf8');
-    fs.renameSync(tmpPath, this.dbPath);
+    try {
+      const serialized = JSON.stringify(data, null, 2);
+      fs.writeFileSync(tmpPath, serialized, 'utf8');
+      fs.renameSync(tmpPath, this.dbPath);
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
     try {
       const stats = fs.statSync(this.dbPath);
       this.lastLoadedMtime = stats.mtimeMs;
@@ -259,11 +330,240 @@ export class PatchversionDatabase implements IPersistenceStore {
     return tenant;
   }
 
+  private findCommittedReservationPeriodStartJson(
+    tenantId: string,
+    patchId: string,
+    reservationsMap: Record<string, PrQuotaReservationRecord> | undefined = this.data.prQuotaReservations,
+  ): string | null {
+    if (!reservationsMap) return null;
+    const committed = Object.values(reservationsMap)
+      .filter(
+        r =>
+          r.tenantId === tenantId &&
+          r.patchId === patchId &&
+          r.status === 'committed',
+      )
+      .sort((a, b) => {
+        const aCommitted = a.committedAt ? new Date(a.committedAt).getTime() : 0;
+        const bCommitted = b.committedAt ? new Date(b.committedAt).getTime() : 0;
+        if (bCommitted !== aCommitted) return bCommitted - aCommitted;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      });
+    return committed[0]?.periodStart ?? null;
+  }
+
+  private countMonthlyPullRequestsUnlocked(
+    tenantId: string,
+    sinceDate: Date,
+    reservationsMap: Record<string, PrQuotaReservationRecord> | undefined = this.data.prQuotaReservations,
+    opsMap: Record<string, DeliveryOperationRecord> | undefined = this.data.deliveryOperations,
+  ): number {
+    const periodStart = startOfUtcMonth(sinceDate);
+    const periodStartIso = periodStart.toISOString();
+    const periodEndIso = nextUtcMonthStart(periodStart).toISOString();
+    return Object.values(this.data.pullRequests).filter(pr => {
+      if (pr.tenantId !== tenantId || pr.isSimulation) return false;
+      const committedPeriod = this.findCommittedReservationPeriodStartJson(
+        tenantId,
+        pr.patchId,
+        reservationsMap,
+      );
+      const op = opsMap?.[pr.patchId];
+      const opPeriod = op && op.tenantId === tenantId ? op.periodStart ?? null : null;
+      const attributed = resolvePullRequestBillingPeriodStart({
+        prCreatedAt: pr.createdAt,
+        reservationPeriodStart: committedPeriod,
+        operationPeriodStart: opPeriod,
+      });
+      return attributed >= periodStartIso && attributed < periodEndIso;
+    }).length;
+  }
+
+  private countHeldReservationsUnlocked(
+    tenantId: string,
+    periodStartIso: string,
+    nowMs: number,
+    excludePatchId?: string,
+    reservationsMap: Record<string, PrQuotaReservationRecord> | undefined = this.data.prQuotaReservations,
+    opsMap: Record<string, DeliveryOperationRecord> | undefined = this.data.deliveryOperations,
+  ): number {
+    if (!reservationsMap) return 0;
+    return Object.values(reservationsMap).filter(r => {
+      if (r.tenantId !== tenantId || r.status !== 'reserved') return false;
+      if (excludePatchId && r.patchId === excludePatchId) return false;
+      const resPeriod = startOfUtcMonth(new Date(r.periodStart)).toISOString();
+      if (resPeriod !== periodStartIso) return false;
+      if (new Date(r.expiresAt).getTime() > nowMs) return true;
+      return this.hasQuotaRetainingDeliveryOperation(tenantId, r.patchId, opsMap);
+    }).length;
+  }
+
   getMonthlyPullRequestCount(tenantId: string, sinceDate: Date): number {
-    const sinceMs = sinceDate.getTime();
-    return Object.values(this.data.pullRequests).filter(
-      pr => pr.tenantId === tenantId && !pr.isSimulation && new Date(pr.createdAt).getTime() >= sinceMs,
-    ).length;
+    this.maybeReload();
+    return this.countMonthlyPullRequestsUnlocked(tenantId, sinceDate);
+  }
+
+  getMonthlyQuotaUsage(tenantId: string, now = new Date()): MonthlyQuotaUsage {
+    this.maybeReload();
+    const tenant = this.getTenant(tenantId);
+    if (!tenant) {
+      throw new Error(`Tenant ${tenantId} not found`);
+    }
+    const periodStart = startOfUtcMonth(now);
+    const periodEnd = nextUtcMonthStart(periodStart);
+    const periodStartIso = periodStart.toISOString();
+    const periodEndIso = periodEnd.toISOString();
+    const used = this.countMonthlyPullRequestsUnlocked(tenantId, periodStart);
+    const held = this.countHeldReservationsUnlocked(tenantId, periodStartIso, Date.now());
+    const limit = monthlyPrQuotaForPlan(tenant.plan);
+    const total = used + held;
+    const remaining = Number.isFinite(limit) ? Math.max(0, limit - total) : Number.POSITIVE_INFINITY;
+    return {
+      periodStart: periodStartIso,
+      periodEnd: periodEndIso,
+      used,
+      held,
+      total,
+      limit,
+      remaining,
+    };
+  }
+
+  getDeliveryQuotaState(tenantId: string, patchId: string): DeliveryQuotaState {
+    this.maybeReload();
+    const tenant = this.getTenant(tenantId);
+    if (!tenant) {
+      throw new Error(`Tenant ${tenantId} not found`);
+    }
+    const nowMs = Date.now();
+    const currentPeriodStart = startOfUtcMonth(new Date(nowMs)).toISOString();
+    const plan = (tenant.plan || 'developer') as TenantPlan;
+    const limit = monthlyPrQuotaForPlan(plan);
+
+    const rawOp = this.data.deliveryOperations?.[patchId];
+    const op = rawOp && rawOp.tenantId === tenantId ? rawOp : null;
+
+    const allReservations = Object.values(this.data.prQuotaReservations || {});
+    // Exact-ID lookup without tenant/patch filter so foreign ownership is detected fail-closed.
+    const linkedRaw = op?.reservationId
+      ? allReservations.find(r => r.id === op.reservationId) ?? null
+      : null;
+
+    const patchReservations = allReservations.filter(
+      r => r.tenantId === tenantId && r.patchId === patchId,
+    );
+    const hasReservationHistory = patchReservations.length > 0;
+    const hasCommittedReservation = patchReservations.some(r => r.status === 'committed');
+
+    const eligibility = classifyDeliveryQuotaEligibility({
+      tenantId,
+      patchId,
+      currentPeriodStart,
+      operation: op
+        ? {
+            status: op.status,
+            reservationId: op.reservationId,
+            periodStart: op.periodStart,
+          }
+        : null,
+      linkedReservation: linkedRaw
+        ? {
+            id: linkedRaw.id,
+            tenantId: linkedRaw.tenantId,
+            patchId: linkedRaw.patchId,
+            periodStart: linkedRaw.periodStart,
+            status: linkedRaw.status,
+          }
+        : null,
+      hasReservationHistory,
+      hasCommittedReservation,
+      reservationTableAvailable: true,
+    });
+
+    let activeRaw: PrQuotaReservationRecord | null = null;
+    if (op?.reservationId) {
+      if (
+        linkedRaw &&
+        linkedRaw.tenantId === tenantId &&
+        linkedRaw.patchId === patchId &&
+        linkedRaw.status === 'reserved'
+      ) {
+        activeRaw = linkedRaw;
+      }
+    } else {
+      // Include current-month and prior-month reserved rows (e.g., UTC midnight rollover
+      // between claimDelivery and post-claim authorization), while excluding future months.
+      const candidateReserved = patchReservations
+        .filter(r => {
+          if (r.status !== 'reserved') return false;
+          const normalized = startOfUtcMonth(new Date(r.periodStart)).toISOString();
+          return normalized <= currentPeriodStart;
+        })
+        .sort((a, b) => {
+          const aUnexpired = new Date(a.expiresAt).getTime() > nowMs ? 1 : 0;
+          const bUnexpired = new Date(b.expiresAt).getTime() > nowMs ? 1 : 0;
+          if (aUnexpired !== bUnexpired) return bUnexpired - aUnexpired;
+          const timeDiff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+          if (timeDiff !== 0) return timeDiff;
+          return b.id.localeCompare(a.id);
+        });
+      activeRaw = candidateReserved[0] ?? null;
+    }
+
+    let activeReservation: ActivePatchQuotaReservation | null = null;
+    if (activeRaw) {
+      const normalizedPeriod = startOfUtcMonth(new Date(activeRaw.periodStart)).toISOString();
+      activeReservation = {
+        id: activeRaw.id,
+        tenantId: activeRaw.tenantId,
+        patchId: activeRaw.patchId,
+        periodStart: normalizedPeriod,
+        status: activeRaw.status,
+        workerId: activeRaw.workerId,
+        expiresAt: activeRaw.expiresAt,
+        isExpired: new Date(activeRaw.expiresAt).getTime() <= nowMs,
+        isPriorMonth: normalizedPeriod < currentPeriodStart,
+      };
+    }
+
+    const rawClaim = this.data.deliveryClaims?.[patchId];
+    const deliveryClaim =
+      rawClaim && rawClaim.tenantId === tenantId
+        ? {
+            id: rawClaim.id,
+            tenantId: rawClaim.tenantId,
+            patchId: rawClaim.patchId,
+            workerId: rawClaim.workerId,
+            status: rawClaim.status,
+            expiresAt: rawClaim.expiresAt,
+            isExpired: new Date(rawClaim.expiresAt).getTime() <= nowMs,
+          }
+        : null;
+
+    return {
+      currentPeriodStart,
+      plan,
+      limit,
+      eligibility,
+      activeReservation,
+      deliveryClaim,
+      hasReservationHistory,
+      hasCommittedReservation,
+      reservationTableAvailable: true,
+      operation: op
+        ? {
+            status: op.status,
+            reservationId: op.reservationId,
+            periodStart: op.periodStart,
+            workerId: op.workerId,
+            leaseExpiresAt: op.leaseExpiresAt,
+            isLeaseExpired:
+              !op.leaseExpiresAt || new Date(op.leaseExpiresAt).getTime() <= nowMs,
+            githubRequestPhase: op.githubRequestPhase,
+            githubPrNumber: op.githubPrNumber,
+          }
+        : undefined,
+    };
   }
 
   createUser(
@@ -706,20 +1006,26 @@ export class PatchversionDatabase implements IPersistenceStore {
     payload: TPayload,
     maxAttempts = 3,
   ): JobRecord<TPayload> {
-    const repo = this.getRepository(tenantId, repositoryId);
+    this.maybeReload();
+    const requiredTenant = parseRequiredTenantId(tenantId);
+    if (!requiredTenant) {
+      throw new Error(`Repository ${repositoryId} not found for tenant ${tenantId}`);
+    }
+    const repo = this.getRepository(requiredTenant, repositoryId);
     if (!repo) throw new Error(`Repository ${repositoryId} not found for tenant ${tenantId}`);
 
     const id = `job_${crypto.randomUUID()}`;
     const now = new Date().toISOString();
+    const safeMaxAttempts = Number.isInteger(maxAttempts) && maxAttempts > 0 ? maxAttempts : 3;
     const job: JobRecord<TPayload> = {
       id,
-      tenantId,
+      tenantId: requiredTenant,
       repositoryId,
       type,
       status: 'queued',
       payload,
       attempts: 0,
-      maxAttempts,
+      maxAttempts: safeMaxAttempts,
       runAfter: now,
       createdAt: now,
       updatedAt: now,
@@ -727,96 +1033,232 @@ export class PatchversionDatabase implements IPersistenceStore {
 
     this.data.jobs[id] = job as JobRecord;
     this.save();
-    return job;
+    return { ...job };
   }
 
   getJob(tenantId: string, id: string): JobRecord | null {
+    this.maybeReload();
+    const requiredTenant = parseRequiredTenantId(tenantId);
+    if (!requiredTenant) return null;
     const job = this.data.jobs[id];
-    if (!job || job.tenantId !== tenantId) return null;
-    return job;
+    if (!job || job.tenantId !== requiredTenant) return null;
+    return { ...job };
   }
 
   listJobs(tenantId: string, repositoryId?: string): JobRecord[] {
-    return Object.values(this.data.jobs).filter(
-      j => j.tenantId === tenantId && (!repositoryId || j.repositoryId === repositoryId),
-    ).sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    this.maybeReload();
+    const requiredTenant = parseRequiredTenantId(tenantId);
+    if (!requiredTenant) return [];
+    return Object.values(this.data.jobs)
+      .filter((j) => j.tenantId === requiredTenant && (!repositoryId || j.repositoryId === repositoryId))
+      .sort((a, b) => {
+        const diff = new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+        if (diff !== 0) return diff;
+        return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+      })
+      .map((j) => ({ ...j }));
   }
 
   claimNextJob(tenantId: string, workerId: string): JobRecord | null {
+    this.maybeReload();
     const requiredTenant = parseRequiredTenantId(tenantId);
     if (!requiredTenant) return null;
+    const validWorkerId = assertValidJobWorkerId(workerId);
 
-    const now = new Date();
-    const nowIso = now.toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    let mutated = false;
 
+    // Phase 1: recover expired running leases for this tenant only before claiming.
     for (const job of Object.values(this.data.jobs)) {
       if (job.tenantId !== requiredTenant) continue;
-
-      if (job.status === 'queued' && new Date(job.runAfter) <= now) {
-        job.status = 'running';
-        job.lockedAt = nowIso;
-        job.lockedBy = workerId;
-        job.attempts += 1;
-        job.updatedAt = nowIso;
-        this.save();
-        return job;
-      }
-      // Abandoned worker recovery: lock timeout after 10 minutes (this tenant only)
       if (job.status === 'running' && job.lockedAt) {
-        const lockAge = now.getTime() - new Date(job.lockedAt).getTime();
-        if (lockAge > 600_000) {
+        const lockAge = nowMs - new Date(job.lockedAt).getTime();
+        if (lockAge > JOB_LEASE_TIMEOUT_MS) {
           if (job.attempts < job.maxAttempts) {
             job.status = 'queued';
-            job.lockedAt = undefined;
-            job.lockedBy = undefined;
-            job.updatedAt = nowIso;
-            this.save();
           } else {
             job.status = 'failed';
             job.error = 'Job abandoned by worker and exceeded max attempts';
-            job.updatedAt = nowIso;
-            this.save();
           }
+          job.lockedAt = undefined;
+          job.lockedBy = undefined;
+          job.updatedAt = nowIso;
+          mutated = true;
         }
       }
+    }
+
+    // Phase 2: deterministically claim the next eligible queued job in FIFO order
+    // (runAfter ASC, createdAt ASC, id ASC) within the same call.
+    const eligible = Object.values(this.data.jobs)
+      .filter(
+        (job) =>
+          job.tenantId === requiredTenant &&
+          job.status === 'queued' &&
+          new Date(job.runAfter).getTime() <= nowMs,
+      )
+      .sort(compareJobsForClaim);
+
+    if (eligible.length > 0) {
+      const job = eligible[0];
+      job.status = 'running';
+      job.lockedAt = nowIso;
+      job.lockedBy = validWorkerId;
+      job.attempts += 1;
+      job.updatedAt = nowIso;
+      this.save();
+      return { ...job };
+    }
+
+    if (mutated) {
+      this.save();
     }
     return null;
   }
 
-  completeJob<TResult>(tenantId: string, jobId: string, result: TResult): void {
+  renewJobLease(tenantId: string, jobId: string, workerId: string): JobRecord {
+    this.maybeReload();
     const requiredTenant = parseRequiredTenantId(tenantId);
     const job = requiredTenant ? this.data.jobs[jobId] : undefined;
     if (!requiredTenant || !job || job.tenantId !== requiredTenant) {
       throw new Error(`Job ${jobId} not found`);
     }
+    const validWorkerId = assertValidJobWorkerId(workerId, jobId);
+    if (job.status !== 'running') {
+      throw new JobTransitionError(jobId, job.status, 'running');
+    }
+    if (!job.lockedBy || !job.lockedAt) {
+      throw new JobLeaseError({ jobId, reason: 'not_locked', expectedWorkerId: validWorkerId });
+    }
+    if (job.lockedBy !== validWorkerId) {
+      throw new JobLeaseError({
+        jobId,
+        reason: 'worker_mismatch',
+        expectedWorkerId: validWorkerId,
+        actualWorkerId: job.lockedBy,
+      });
+    }
+    const nowMs = Date.now();
+    if (nowMs - new Date(job.lockedAt).getTime() > JOB_LEASE_TIMEOUT_MS) {
+      throw new JobLeaseError({
+        jobId,
+        reason: 'lease_expired',
+        expectedWorkerId: validWorkerId,
+        actualWorkerId: job.lockedBy,
+      });
+    }
+
+    const nowIso = new Date(nowMs).toISOString();
+    job.lockedAt = nowIso;
+    job.updatedAt = nowIso;
+    this.save();
+    return { ...job };
+  }
+
+  completeJob<TResult>(tenantId: string, jobId: string, result?: TResult, workerId?: string): void {
+    this.maybeReload();
+    const requiredTenant = parseRequiredTenantId(tenantId);
+    const job = requiredTenant ? this.data.jobs[jobId] : undefined;
+    if (!requiredTenant || !job || job.tenantId !== requiredTenant) {
+      throw new Error(`Job ${jobId} not found`);
+    }
+    if (job.status === 'completed') {
+      // Legacy no-workerId compatibility path: immutable no-op preserving original result.
+      if (workerId === undefined) {
+        return;
+      }
+      assertValidJobWorkerId(workerId, jobId);
+      throw new JobTransitionError(jobId, 'completed', 'completed');
+    }
+    if (job.status !== 'running') {
+      throw new JobTransitionError(jobId, job.status, 'completed');
+    }
+
+    // Normal running-job completion strictly requires valid worker ownership and live lease.
+    const validWorkerId = assertValidJobWorkerId(workerId, jobId);
+    if (!job.lockedBy || !job.lockedAt) {
+      throw new JobLeaseError({ jobId, reason: 'not_locked', expectedWorkerId: validWorkerId });
+    }
+    if (job.lockedBy !== validWorkerId) {
+      throw new JobLeaseError({
+        jobId,
+        reason: 'worker_mismatch',
+        expectedWorkerId: validWorkerId,
+        actualWorkerId: job.lockedBy,
+      });
+    }
+    const nowMs = Date.now();
+    if (nowMs - new Date(job.lockedAt).getTime() > JOB_LEASE_TIMEOUT_MS) {
+      throw new JobLeaseError({
+        jobId,
+        reason: 'lease_expired',
+        expectedWorkerId: validWorkerId,
+        actualWorkerId: job.lockedBy,
+      });
+    }
+
     job.status = 'completed';
     job.result = result;
     job.lockedAt = undefined;
     job.lockedBy = undefined;
-    job.updatedAt = new Date().toISOString();
+    job.updatedAt = new Date(nowMs).toISOString();
     this.save();
   }
 
-  failJob(tenantId: string, jobId: string, error: string, retryable = true, retryDelayMs?: number): void {
+  failJob(
+    tenantId: string,
+    jobId: string,
+    error: string,
+    retryable = true,
+    retryDelayMs?: number,
+    workerId?: string,
+  ): void {
+    this.maybeReload();
     const requiredTenant = parseRequiredTenantId(tenantId);
     const job = requiredTenant ? this.data.jobs[jobId] : undefined;
     if (!requiredTenant || !job || job.tenantId !== requiredTenant) {
       throw new Error(`Job ${jobId} not found`);
     }
-    const now = new Date();
+    if (job.status !== 'running') {
+      throw new JobTransitionError(jobId, job.status, retryable ? 'queued' : 'failed');
+    }
+
+    // Normal running-job failure strictly requires valid worker ownership and live lease.
+    const validWorkerId = assertValidJobWorkerId(workerId, jobId);
+    if (!job.lockedBy || !job.lockedAt) {
+      throw new JobLeaseError({ jobId, reason: 'not_locked', expectedWorkerId: validWorkerId });
+    }
+    if (job.lockedBy !== validWorkerId) {
+      throw new JobLeaseError({
+        jobId,
+        reason: 'worker_mismatch',
+        expectedWorkerId: validWorkerId,
+        actualWorkerId: job.lockedBy,
+      });
+    }
+    const nowMs = Date.now();
+    if (nowMs - new Date(job.lockedAt).getTime() > JOB_LEASE_TIMEOUT_MS) {
+      throw new JobLeaseError({
+        jobId,
+        reason: 'lease_expired',
+        expectedWorkerId: validWorkerId,
+        actualWorkerId: job.lockedBy,
+      });
+    }
+
     if (retryable && job.attempts < job.maxAttempts) {
+      const delayMs = calculateJobRetryDelayMs(job.attempts, retryDelayMs);
       job.status = 'queued';
       job.error = error;
-      // Exponential backoff: 2s, 4s, 8s... or custom retry delay
-      const delayMs = retryDelayMs !== undefined ? retryDelayMs : Math.pow(2, job.attempts) * 1000;
-      job.runAfter = new Date(now.getTime() + delayMs).toISOString();
+      job.runAfter = new Date(nowMs + delayMs).toISOString();
     } else {
       job.status = 'failed';
       job.error = error;
     }
     job.lockedAt = undefined;
     job.lockedBy = undefined;
-    job.updatedAt = now.toISOString();
+    job.updatedAt = new Date(nowMs).toISOString();
     this.save();
   }
 
@@ -1134,7 +1576,98 @@ export class PatchversionDatabase implements IPersistenceStore {
       throw new Error(`Approval ${approval.id} is not active (current status: ${approval.status})`);
     }
 
-    // Mark approval as used only after all checks pass and duplicate check confirms a new PR is being created
+    // Validate durable operation + reservation invariants BEFORE mutating any live state.
+    const op = this.data.deliveryOperations?.[data.patchId];
+    if (op) {
+      if (
+        op.tenantId !== tenantId ||
+        op.patchId !== data.patchId ||
+        op.findingId !== finding.id
+      ) {
+        throw new DeliveryReservationInvariantError({
+          reason: 'operation_ownership_mismatch',
+          tenantId,
+          patchId: data.patchId,
+          actualTenantId: op.tenantId,
+          actualPatchId: op.patchId,
+        });
+      }
+    }
+
+    const hasExplicitReservationRef = Boolean(
+      op && op.reservationId !== undefined && op.reservationId !== null,
+    );
+    const opReservationId = hasExplicitReservationRef ? String(op!.reservationId) : null;
+    const currentPeriodStartMs = startOfUtcMonth().getTime();
+    const allReservations = Object.values(this.data.prQuotaReservations ?? {});
+    const reservationsToCommit: PrQuotaReservationRecord[] = [];
+
+    if (opReservationId !== null) {
+      const exact = allReservations.find(r => r.id === opReservationId);
+      if (!exact) {
+        throw new DeliveryReservationInvariantError({
+          reason: 'missing_reservation',
+          tenantId,
+          patchId: data.patchId,
+          reservationId: opReservationId,
+        });
+      }
+      if (exact.tenantId !== tenantId) {
+        throw new DeliveryReservationInvariantError({
+          reason: 'tenant_mismatch',
+          tenantId,
+          patchId: data.patchId,
+          reservationId: opReservationId,
+          actualTenantId: exact.tenantId,
+          actualPatchId: exact.patchId,
+        });
+      }
+      if (exact.patchId !== data.patchId) {
+        throw new DeliveryReservationInvariantError({
+          reason: 'patch_mismatch',
+          tenantId,
+          patchId: data.patchId,
+          reservationId: opReservationId,
+          actualTenantId: exact.tenantId,
+          actualPatchId: exact.patchId,
+        });
+      }
+
+      // Already-committed exact reservation is an idempotent no-op (preserve committedAt).
+      if (exact.status === 'reserved') {
+        reservationsToCommit.push(exact);
+      }
+
+      // Verified cross-month retry: also commit active current-month retry reservation for same tenant+patch.
+      const exactPeriodStartMs = new Date(exact.periodStart).getTime();
+      if (exactPeriodStartMs !== currentPeriodStartMs) {
+        for (const r of allReservations) {
+          if (
+            r.id !== exact.id &&
+            r.tenantId === tenantId &&
+            r.patchId === data.patchId &&
+            new Date(r.periodStart).getTime() === currentPeriodStartMs &&
+            r.status === 'reserved'
+          ) {
+            reservationsToCommit.push(r);
+          }
+        }
+      }
+    } else {
+      // Approved fallback for missing operation or NULL reservation reference: current UTC month only.
+      for (const r of allReservations) {
+        if (
+          r.tenantId === tenantId &&
+          r.patchId === data.patchId &&
+          new Date(r.periodStart).getTime() === currentPeriodStartMs &&
+          r.status === 'reserved'
+        ) {
+          reservationsToCommit.push(r);
+        }
+      }
+    }
+
+    // Apply all in-memory mutations together only after every invariant check has succeeded.
     approval.status = 'used';
 
     const id = `pr_${crypto.randomUUID()}`;
@@ -1150,6 +1683,12 @@ export class PatchversionDatabase implements IPersistenceStore {
     this.data.pullRequests[id] = pr;
 
     finding.status = 'pr_created';
+
+    if (!this.data.prQuotaReservations) this.data.prQuotaReservations = {};
+    for (const reservation of reservationsToCommit) {
+      reservation.status = 'committed';
+      reservation.committedAt = now;
+    }
 
     this.save();
     return pr;
@@ -1426,20 +1965,22 @@ export class PatchversionDatabase implements IPersistenceStore {
     tenantId: string,
     patchId: string,
     workerId: string,
-    ttlSeconds = 120,
+    ttlSeconds = 180,
   ): boolean {
     this.maybeReload();
-    if (!this.data.deliveryClaims) {
-      this.data.deliveryClaims = {};
-    }
 
-    // Verify patch exists and belongs to tenant
+    // Verify patch exists and belongs to tenant (read-only; no state mutation before staging).
     const patch = this.getPatch(tenantId, patchId);
     if (!patch) {
       throw new Error(`Patch ${patchId} not found for tenant ${tenantId}`);
     }
 
-    // First check if PR for this patch already exists
+    const tenant = this.getTenant(tenantId);
+    if (!tenant) {
+      throw new Error(`Tenant ${tenantId} not found`);
+    }
+
+    // First check if PR for this patch already exists (idempotent; no new quota)
     const existingPr = Object.values(this.data.pullRequests).find(
       p => p.tenantId === tenantId && p.patchId === patchId,
     );
@@ -1454,7 +1995,68 @@ export class PatchversionDatabase implements IPersistenceStore {
     }
 
     const now = Date.now();
-    const existingClaim = this.data.deliveryClaims[patchId];
+    const rawOwnOp = this.data.deliveryOperations?.[patchId];
+    const readOwnOp = rawOwnOp && rawOwnOp.tenantId === tenantId ? rawOwnOp : null;
+
+    // Option 3A: terminal delivery operations cannot acquire a new delivery claim or reservation.
+    if (readOwnOp && isTerminalDeliveryOperationStatus(readOwnOp.status)) {
+      return false;
+    }
+
+    // H2 (parity with PostgreSQL): check live own/sibling delivery_operation leases
+    // BEFORE any expired-claim recovery so probing workers never mutate active leases/claims.
+    if (this.hasLiveDeliveryOperationLease(tenantId, patchId, now)) {
+      return false;
+    }
+    const siblingLiveLease = this.findSiblingLiveDeliveryOperationLease(
+      tenantId,
+      patch.findingId,
+      patchId,
+      now,
+    );
+    if (siblingLiveLease) {
+      return false;
+    }
+
+    // Deep-cloned mutation staging across all mutable delivery collections so early returns,
+    // QuotaExceededError, DeliveryReservationInvariantError, or save() failures leave
+    // original in-memory collections and nested object properties completely unmodified.
+    const stagedClaims: Record<string, DeliveryClaimRecord> = structuredClone(
+      this.data.deliveryClaims ?? {},
+    );
+    const stagedReservations: Record<string, PrQuotaReservationRecord> = structuredClone(
+      this.data.prQuotaReservations ?? {},
+    );
+    const stagedOps: Record<string, DeliveryOperationRecord> | undefined =
+      this.data.deliveryOperations ? structuredClone(this.data.deliveryOperations) : undefined;
+    const rawStagedOwnOp = stagedOps?.[patchId];
+    const ownOp = rawStagedOwnOp && rawStagedOwnOp.tenantId === tenantId ? rawStagedOwnOp : null;
+
+    // Recover expired-but-still-active claims for this finding on staged state (and free quota).
+    for (const claim of Object.values(stagedClaims)) {
+      if (claim.tenantId !== tenantId || claim.status !== 'active') continue;
+      const claimFindingId =
+        claim.findingId || this.getPatch(tenantId, claim.patchId)?.findingId;
+      if (claimFindingId !== patch.findingId) continue;
+      if (new Date(claim.expiresAt).getTime() <= now) {
+        claim.status = 'released';
+        // Do not release quota solely because claim TTL expired while a retaining
+        // delivery operation still exists for this patch (M5 full semantics).
+        if (!this.hasQuotaRetainingDeliveryOperation(tenantId, claim.patchId, stagedOps)) {
+          for (const reservation of Object.values(stagedReservations)) {
+            if (
+              reservation.tenantId === tenantId &&
+              reservation.patchId === claim.patchId &&
+              reservation.status === 'reserved'
+            ) {
+              reservation.status = 'released';
+            }
+          }
+        }
+      }
+    }
+
+    const existingClaim = stagedClaims[patchId];
     if (existingClaim && existingClaim.status === 'active') {
       const expiresAt = new Date(existingClaim.expiresAt).getTime();
       if (expiresAt > now) {
@@ -1462,14 +2064,111 @@ export class PatchversionDatabase implements IPersistenceStore {
       }
     }
 
-    // Sibling patch on the same finding already holds an active claim — refuse.
-    for (const claim of Object.values(this.data.deliveryClaims)) {
+    // Sibling patch on the same finding already holds an unexpired active claim — refuse.
+    for (const claim of Object.values(stagedClaims)) {
       if (claim.patchId === patchId) continue;
       if (claim.tenantId !== tenantId || claim.status !== 'active') continue;
       if (new Date(claim.expiresAt).getTime() <= now) continue;
-      const otherPatch = this.getPatch(tenantId, claim.patchId);
-      if (otherPatch && otherPatch.findingId === patch.findingId) {
+      const claimFindingId =
+        claim.findingId || this.getPatch(tenantId, claim.patchId)?.findingId;
+      if (claimFindingId === patch.findingId) {
         return false;
+      }
+    }
+
+    // Strict UTC month isolation + reservation eligibility classification.
+    const periodStartDate = startOfUtcMonth(new Date(now));
+    const periodStart = periodStartDate.toISOString();
+    const limit = monthlyPrQuotaForPlan(tenant.plan);
+
+    const allReservations = Object.values(stagedReservations);
+    const linkedRaw = ownOp?.reservationId
+      ? allReservations.find(r => r.id === ownOp.reservationId) ?? null
+      : null;
+    const patchReservations = allReservations.filter(
+      r => r.tenantId === tenantId && r.patchId === patchId,
+    );
+    const hasReservationHistory = patchReservations.length > 0;
+    const hasCommittedReservation = patchReservations.some(r => r.status === 'committed');
+
+    const eligibility = classifyDeliveryQuotaEligibility({
+      tenantId,
+      patchId,
+      currentPeriodStart: periodStart,
+      operation: ownOp
+        ? {
+            status: ownOp.status,
+            reservationId: ownOp.reservationId,
+            periodStart: ownOp.periodStart,
+          }
+        : null,
+      linkedReservation: linkedRaw
+        ? {
+            id: linkedRaw.id,
+            tenantId: linkedRaw.tenantId,
+            patchId: linkedRaw.patchId,
+            periodStart: linkedRaw.periodStart,
+            status: linkedRaw.status,
+          }
+        : null,
+      hasReservationHistory,
+      hasCommittedReservation,
+      reservationTableAvailable: true,
+    });
+
+    if (eligibility.decision === 'terminal_operation') {
+      return false;
+    }
+    if (eligibility.decision === 'fail_closed_invariant') {
+      throw new DeliveryReservationInvariantError({
+        reason: eligibility.reason,
+        tenantId,
+        patchId,
+        reservationId: eligibility.reservationId,
+        actualTenantId: eligibility.actualTenantId,
+        actualPatchId: eligibility.actualPatchId,
+        message: eligibility.message,
+      });
+    }
+
+    // Sweep expired non-retaining reservations across ALL periods on staged state (M5 retain semantics).
+    for (const reservation of Object.values(stagedReservations)) {
+      if (
+        reservation.tenantId === tenantId &&
+        reservation.status === 'reserved' &&
+        new Date(reservation.expiresAt).getTime() <= now
+      ) {
+        if (this.hasQuotaRetainingDeliveryOperation(tenantId, reservation.patchId, stagedOps)) {
+          continue;
+        }
+        reservation.status = 'released';
+      }
+    }
+
+    if (
+      Number.isFinite(limit) &&
+      eligibility.decision === 'require_fresh_current_month'
+    ) {
+      const used = this.countMonthlyPullRequestsUnlocked(
+        tenantId,
+        periodStartDate,
+        stagedReservations,
+        stagedOps,
+      );
+      const held = this.countHeldReservationsUnlocked(
+        tenantId,
+        periodStart,
+        now,
+        patchId,
+        stagedReservations,
+        stagedOps,
+      );
+      if (used + held >= limit) {
+        throw new QuotaExceededError(
+          (tenant.plan as TenantPlan) || 'developer',
+          used + held,
+          limit,
+        );
       }
     }
 
@@ -1481,23 +2180,154 @@ export class PatchversionDatabase implements IPersistenceStore {
       id,
       tenantId,
       patchId,
+      findingId: patch.findingId,
       workerId,
       claimedAt,
       expiresAt,
       status: 'active',
     };
 
-    this.data.deliveryClaims[patchId] = claim;
-    this.save();
+    stagedClaims[patchId] = claim;
+
+    if (eligibility.decision === 'reuse_reserved') {
+      // Reuse exact owned reservation (same-month or prior-month): update worker ownership
+      // and monotonically extend TTL; never create a duplicate current-month reservation.
+      const target = Object.values(stagedReservations).find(
+        r =>
+          r.id === eligibility.reservationId &&
+          r.tenantId === tenantId &&
+          r.patchId === patchId &&
+          r.status === 'reserved',
+      );
+      if (!target) {
+        throw new DeliveryReservationInvariantError({
+          reason: 'missing_reservation',
+          tenantId,
+          patchId,
+          reservationId: eligibility.reservationId,
+        });
+      }
+      target.workerId = workerId;
+      const existingExpMs = target.expiresAt ? new Date(target.expiresAt).getTime() : Number.NaN;
+      const targetExpMs = now + ttlSeconds * 1000;
+      if (!Number.isFinite(existingExpMs) || targetExpMs > existingExpMs) {
+        target.expiresAt = expiresAt;
+      }
+    } else if (eligibility.decision === 'reuse_prior_unlimited_period') {
+      // Preserve originating prior-month unlimited billing period; do not create Month M reservation.
+    } else if (eligibility.decision === 'require_fresh_current_month') {
+      if (Number.isFinite(limit)) {
+        const reservationKey = `${patchId}:${periodStart}`;
+        const existingReservation = stagedReservations[reservationKey];
+        if (existingReservation && existingReservation.status === 'committed') {
+          throw new DeliveryReservationInvariantError({
+            reason: 'operation_ownership_mismatch',
+            tenantId,
+            patchId,
+            reservationId: existingReservation.id,
+            message: `Quota reservation ${existingReservation.id} for patch ${patchId} is already committed`,
+          });
+        }
+        const newReservation: PrQuotaReservationRecord = {
+          id: existingReservation?.id || `qres_${crypto.randomUUID()}`,
+          tenantId,
+          patchId,
+          periodStart,
+          status: 'reserved',
+          workerId,
+          createdAt: claimedAt,
+          expiresAt,
+        };
+        stagedReservations[reservationKey] = newReservation;
+        if (eligibility.rebindOperation && ownOp) {
+          ownOp.reservationId = newReservation.id;
+          ownOp.periodStart = periodStart;
+          ownOp.updatedAt = claimedAt;
+        }
+      } else if (
+        eligibility.rebindOperation &&
+        ownOp &&
+        eligibility.reason === 'released_reservation'
+      ) {
+        ownOp.reservationId = undefined;
+        ownOp.periodStart = periodStart;
+        ownOp.updatedAt = claimedAt;
+      }
+    }
+
+    // Single synchronous commit point; if persistence fails, restore original untouched
+    // map references (zero mutations occurred on those originals).
+    const prevClaims = this.data.deliveryClaims;
+    const prevReservations = this.data.prQuotaReservations;
+    const prevOps = this.data.deliveryOperations;
+    try {
+      this.data.deliveryClaims = stagedClaims;
+      this.data.prQuotaReservations = stagedReservations;
+      if (stagedOps !== undefined) {
+        this.data.deliveryOperations = stagedOps;
+      }
+      this.save();
+    } catch (saveErr) {
+      this.data.deliveryClaims = prevClaims;
+      this.data.prQuotaReservations = prevReservations;
+      this.data.deliveryOperations = prevOps;
+      throw saveErr;
+    }
     return true;
   }
 
-  releaseDeliveryClaim(tenantId: string, patchId: string, status: 'released' | 'completed'): void {
+  releaseDeliveryClaim(
+    tenantId: string,
+    patchId: string,
+    status: 'released' | 'completed',
+    expectedWorkerId?: string,
+  ): void {
+    // Mandatory worker-ownership fence: missing/blank expectedWorkerId fails closed (no-op).
+    const normalizedExpectedWorkerId = expectedWorkerId?.trim();
+    if (!normalizedExpectedWorkerId) {
+      return;
+    }
+
     this.maybeReload();
     if (!this.data.deliveryClaims) return;
     const claim = this.data.deliveryClaims[patchId];
+    let mutated = false;
+
     if (claim && claim.tenantId === tenantId) {
-      claim.status = status;
+      if (claim.workerId !== normalizedExpectedWorkerId) {
+        // Ownership belongs to another worker (active, completed, or released):
+        // never release or mutate their claim or reservation.
+        return;
+      }
+      if (status === 'released' && claim.status === 'completed') {
+        // Never downgrade a completed claim back to released.
+        return;
+      }
+      if (claim.status !== status) {
+        claim.status = status;
+        mutated = true;
+      }
+    }
+
+    if (
+      status === 'released' &&
+      this.data.prQuotaReservations &&
+      !this.hasQuotaRetainingDeliveryOperation(tenantId, patchId)
+    ) {
+      for (const reservation of Object.values(this.data.prQuotaReservations)) {
+        if (
+          reservation.tenantId === tenantId &&
+          reservation.patchId === patchId &&
+          reservation.status === 'reserved' &&
+          reservation.workerId === normalizedExpectedWorkerId
+        ) {
+          reservation.status = 'released';
+          mutated = true;
+        }
+      }
+    }
+
+    if (mutated) {
       this.save();
     }
   }
@@ -1511,6 +2341,431 @@ export class PatchversionDatabase implements IPersistenceStore {
     const claim = this.data.deliveryClaims[patchId];
     if (!claim || claim.tenantId !== tenantId) return null;
     return claim;
+  }
+
+  // --- Durable delivery operations (S5.1) ---
+
+  private ensureDeliveryOperationsMap(): Record<string, DeliveryOperationRecord> {
+    if (!this.data.deliveryOperations) {
+      this.data.deliveryOperations = {};
+    }
+    return this.data.deliveryOperations;
+  }
+
+  private hasQuotaRetainingDeliveryOperation(
+    tenantId: string,
+    patchId: string,
+    opsMap: Record<string, DeliveryOperationRecord> | undefined = this.data.deliveryOperations,
+  ): boolean {
+    const ops = opsMap;
+    if (!ops) return false;
+    const op = ops[patchId];
+    return Boolean(op && op.tenantId === tenantId && shouldRetainQuotaAgainstDeliveryOperation(op));
+  }
+
+  private hasLiveDeliveryOperationLease(
+    tenantId: string,
+    patchId: string,
+    now = Date.now(),
+  ): boolean {
+    const op = this.data.deliveryOperations?.[patchId];
+    if (!op || op.tenantId !== tenantId) return false;
+    if (isTerminalDeliveryOperationStatus(op.status)) return false;
+    if (!op.leaseExpiresAt) return false;
+    return new Date(op.leaseExpiresAt).getTime() > now;
+  }
+
+  private findSiblingLiveDeliveryOperationLease(
+    tenantId: string,
+    findingId: string,
+    excludePatchId: string,
+    now = Date.now(),
+  ): boolean {
+    const ops = this.data.deliveryOperations;
+    if (!ops) return false;
+    for (const op of Object.values(ops)) {
+      if (op.tenantId !== tenantId || op.findingId !== findingId) continue;
+      if (op.patchId === excludePatchId) continue;
+      if (isTerminalDeliveryOperationStatus(op.status)) continue;
+      if (!op.leaseExpiresAt) continue;
+      if (new Date(op.leaseExpiresAt).getTime() > now) return true;
+    }
+    return false;
+  }
+
+  /** Extend claim expiry to at least the given ISO timestamp (H2 claim/lease coupling). */
+  private extendDeliveryClaimExpiryJson(
+    tenantId: string,
+    patchId: string,
+    leaseExpiresAtIso: string,
+  ): void {
+    if (!this.data.deliveryClaims) return;
+    const claim = this.data.deliveryClaims[patchId];
+    if (!claim || claim.tenantId !== tenantId) return;
+    if (claim.status !== 'active') return;
+    const current = new Date(claim.expiresAt).getTime();
+    const target = new Date(leaseExpiresAtIso).getTime();
+    if (target > current) {
+      claim.expiresAt = leaseExpiresAtIso;
+    }
+  }
+
+  private extendLinkedQuotaReservationJson(
+    tenantId: string,
+    patchId: string,
+    extendSeconds: number,
+    reservationId?: string,
+    periodStart?: string,
+  ): void {
+    if (!this.data.prQuotaReservations || extendSeconds <= 0) return;
+    const targetMs = Date.now() + extendSeconds * 1000;
+    const targetIso = new Date(targetMs).toISOString();
+    const applyMonotonicExpiry = (reservation: PrQuotaReservationRecord) => {
+      const existingMs = reservation.expiresAt
+        ? new Date(reservation.expiresAt).getTime()
+        : Number.NaN;
+      if (!Number.isFinite(existingMs) || targetMs > existingMs) {
+        reservation.expiresAt = targetIso;
+      }
+    };
+
+    if (reservationId) {
+      // Exact ownership scope: require matching id, tenantId, patchId, and reserved status; never fall back.
+      const exact = Object.values(this.data.prQuotaReservations).find(
+        (r) =>
+          r.id === reservationId &&
+          r.tenantId === tenantId &&
+          r.patchId === patchId &&
+          r.status === 'reserved',
+      );
+      if (exact) {
+        applyMonotonicExpiry(exact);
+      }
+      return;
+    }
+
+    for (const reservation of Object.values(this.data.prQuotaReservations)) {
+      if (
+        reservation.tenantId !== tenantId ||
+        reservation.patchId !== patchId ||
+        reservation.status !== 'reserved'
+      ) {
+        continue;
+      }
+      if (periodStart && reservation.periodStart !== periodStart) continue;
+      applyMonotonicExpiry(reservation);
+    }
+  }
+
+  getDeliveryOperation(tenantId: string, patchId: string): DeliveryOperationRecord | null {
+    this.maybeReload();
+    if (!tenantId || typeof tenantId !== 'string' || tenantId.trim() === '' || tenantId.includes('\0')) {
+      return null;
+    }
+    const ops = this.ensureDeliveryOperationsMap();
+    const op = ops[patchId];
+    if (!op || op.tenantId !== tenantId) return null;
+    return { ...op };
+  }
+
+  ensureDeliveryOperation(input: EnsureDeliveryOperationInput): DeliveryOperationRecord {
+    this.maybeReload();
+    const { tenantId, patchId, branchName } = input;
+    if (!tenantId?.trim() || tenantId.includes('\0')) {
+      throw new Error('Unauthorized: invalid tenant id');
+    }
+    if (!branchName?.trim()) {
+      throw new Error('branchName is required for delivery operation');
+    }
+
+    const tenant = this.getTenant(tenantId);
+    if (!tenant) throw new Error(`Tenant ${tenantId} not found`);
+
+    const patch = this.getPatch(tenantId, patchId);
+    if (!patch) throw new Error(`Patch ${patchId} not found for tenant ${tenantId}`);
+
+    const finding = this.getFinding(tenantId, patch.findingId);
+    if (!finding) throw new Error(`Finding ${patch.findingId} not found for tenant ${tenantId}`);
+
+    const ops = this.ensureDeliveryOperationsMap();
+    const existing = ops[patchId];
+    if (existing) {
+      if (existing.tenantId !== tenantId) {
+        throw new Error(`Delivery operation tenant mismatch for patch ${patchId}`);
+      }
+      return { ...existing };
+    }
+
+    for (const op of Object.values(ops)) {
+      if (op.tenantId !== tenantId) continue;
+      if (op.findingId !== patch.findingId) continue;
+      if (op.patchId === patchId) continue;
+      // Non-terminal ops for the finding conflict (partial unique parity with 007).
+      if (
+        op.status !== 'local_persisted' &&
+        op.status !== 'failed_terminal' &&
+        op.status !== 'unresolved_manual_review'
+      ) {
+        throw new DeliveryOperationConflictError(patch.findingId, patchId, op.patchId);
+      }
+    }
+
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+    const leaseSeconds = input.leaseSeconds ?? 0;
+    const leaseExpiresAt =
+      input.workerId && leaseSeconds > 0
+        ? new Date(now + leaseSeconds * 1000).toISOString()
+        : undefined;
+
+    const record = defaultDeliveryOperationRecord({
+      ...input,
+      id: `dop_${crypto.randomUUID()}`,
+      findingId: patch.findingId,
+      repositoryId: finding.repositoryId,
+      nowIso,
+      leaseExpiresAt,
+    });
+
+    // Prefer linking to newest existing reserved quota for this patch when present.
+    if (!record.reservationId && this.data.prQuotaReservations) {
+      const reserved = Object.values(this.data.prQuotaReservations)
+        .filter(
+          (r) =>
+            r.tenantId === tenantId &&
+            r.patchId === patchId &&
+            r.status === 'reserved',
+        )
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())[0];
+      if (reserved) {
+        record.reservationId = reserved.id;
+        record.periodStart = startOfUtcMonth(new Date(reserved.periodStart)).toISOString();
+      }
+    }
+    if (!record.periodStart) {
+      record.periodStart = startOfUtcMonth(new Date(now)).toISOString();
+    }
+
+    ops[patchId] = record;
+    this.save();
+    return { ...record };
+  }
+
+  acquireDeliveryOperationLease(
+    input: AcquireDeliveryOperationLeaseInput,
+  ): DeliveryOperationRecord {
+    this.maybeReload();
+    const { tenantId, patchId, workerId } = input;
+    const leaseSeconds = input.leaseSeconds ?? 120;
+    const ops = this.ensureDeliveryOperationsMap();
+    const op = ops[patchId];
+    if (!op || op.tenantId !== tenantId) {
+      throw new Error(`Delivery operation not found for patch ${patchId}`);
+    }
+    if (isTerminalDeliveryOperationStatus(op.status)) {
+      throw new DeliveryOperationTransitionError(op.status, op.status);
+    }
+
+    const now = Date.now();
+    const leaseExpiry = op.leaseExpiresAt ? new Date(op.leaseExpiresAt).getTime() : 0;
+    if (op.workerId && op.workerId !== workerId && leaseExpiry > now) {
+      throw new DeliveryOperationLeaseError(patchId, op.workerId);
+    }
+
+    op.workerId = workerId;
+    op.leaseExpiresAt = new Date(now + leaseSeconds * 1000).toISOString();
+    op.updatedAt = new Date(now).toISOString();
+
+    this.extendDeliveryClaimExpiryJson(tenantId, patchId, op.leaseExpiresAt);
+
+    if (isDeliveryOperationRecoverable(op.status)) {
+      const extend = input.reservationExtendSeconds ?? leaseSeconds;
+      this.extendLinkedQuotaReservationJson(
+        tenantId,
+        patchId,
+        extend,
+        op.reservationId,
+        op.periodStart,
+      );
+    }
+
+    this.save();
+    return { ...op };
+  }
+
+  transitionDeliveryOperation(
+    input: TransitionDeliveryOperationInput,
+  ): DeliveryOperationRecord {
+    this.maybeReload();
+    const { tenantId, patchId, workerId, fromStatus, toStatus } = input;
+    const requireLease = input.requireLease !== false;
+    const ops = this.ensureDeliveryOperationsMap();
+    const op = ops[patchId];
+    if (!op || op.tenantId !== tenantId) {
+      throw new Error(`Delivery operation not found for patch ${patchId}`);
+    }
+    // Validate terminal state, expected status, state-machine transition, and lease
+    // against the live operation before any mutation or persistence.
+    if (isTerminalDeliveryOperationStatus(op.status)) {
+      throw new DeliveryOperationTransitionError(op.status, toStatus);
+    }
+    if (op.status !== fromStatus) {
+      throw new DeliveryOperationTransitionError(op.status, toStatus);
+    }
+    assertValidDeliveryOperationTransition(fromStatus, toStatus);
+
+    const now = Date.now();
+    if (requireLease) {
+      const leaseExpiry = op.leaseExpiresAt ? new Date(op.leaseExpiresAt).getTime() : 0;
+      if (!op.workerId || op.workerId !== workerId || leaseExpiry <= now) {
+        throw new DeliveryOperationLeaseError(patchId, op.workerId);
+      }
+    }
+
+    const enteringTerminal = isTerminalDeliveryOperationStatus(toStatus);
+    op.status = toStatus;
+    if (input.expectedCommitSha !== undefined) op.expectedCommitSha = input.expectedCommitSha;
+    if (input.commitSha !== undefined) op.commitSha = input.commitSha;
+    if (input.githubPrNumber !== undefined) op.githubPrNumber = input.githubPrNumber;
+    if (input.githubPrUrl !== undefined) op.githubPrUrl = input.githubPrUrl;
+    if (input.githubRequestPhase !== undefined) op.githubRequestPhase = input.githubRequestPhase;
+    if (input.reconcileStatus !== undefined) op.reconcileStatus = input.reconcileStatus;
+    if (input.lastError !== undefined) op.lastError = input.lastError ?? undefined;
+    if (input.lastErrorCode !== undefined) op.lastErrorCode = input.lastErrorCode ?? undefined;
+    if (input.nextRetryAt !== undefined) op.nextRetryAt = input.nextRetryAt ?? undefined;
+    if (input.reservationId !== undefined) op.reservationId = input.reservationId;
+    if (input.periodStart !== undefined) op.periodStart = input.periodStart;
+    if (input.githubInstallationId !== undefined) {
+      op.githubInstallationId = input.githubInstallationId;
+    }
+    if (input.incrementAttempt) op.attemptCount += 1;
+    if (input.incrementReconcileAttempt) op.reconcileAttemptCount += 1;
+    if (enteringTerminal) {
+      op.workerId = undefined;
+      op.leaseExpiresAt = undefined;
+    }
+    op.updatedAt = new Date(now).toISOString();
+
+    if (!enteringTerminal && op.leaseExpiresAt) {
+      this.extendDeliveryClaimExpiryJson(tenantId, patchId, op.leaseExpiresAt);
+    }
+
+    if (!enteringTerminal && isDeliveryOperationRecoverable(toStatus)) {
+      const extend = input.reservationExtendSeconds ?? 120;
+      this.extendLinkedQuotaReservationJson(
+        tenantId,
+        patchId,
+        extend,
+        op.reservationId,
+        op.periodStart,
+      );
+    }
+
+    this.save();
+    return { ...op };
+  }
+
+  /**
+   * Atomic create-intent CAS (H2). Only ok:true authorizes GitHub PR POST.
+   * Lock order (JSON single-process): op row mutate under in-memory exclusive access;
+   * mirrors PG order tenant→finding→op→claim/reservation conceptually.
+   */
+  beginCreatingPrPhase(input: BeginCreatingPrPhaseInput): BeginCreatingPrPhaseResult {
+    this.maybeReload();
+    const { tenantId, patchId, workerId } = input;
+    const leaseSeconds = input.leaseSeconds ?? 180;
+    const ops = this.ensureDeliveryOperationsMap();
+    const op = ops[patchId];
+    if (!op || op.tenantId !== tenantId) {
+      return { ok: false, reason: 'not_found' };
+    }
+
+    const now = Date.now();
+    const leaseExpiry = op.leaseExpiresAt ? new Date(op.leaseExpiresAt).getTime() : 0;
+    if (!op.workerId || op.workerId !== workerId || leaseExpiry <= now) {
+      return {
+        ok: false,
+        reason: 'lease_lost',
+        operation: { ...op },
+        holderWorkerId: op.workerId,
+      };
+    }
+
+    if (op.githubPrNumber != null) {
+      return { ok: false, reason: 'pr_number_present', operation: { ...op } };
+    }
+    if (op.githubRequestPhase === 'creating_pr') {
+      return { ok: false, reason: 'already_creating_pr', operation: { ...op } };
+    }
+    if (!(CREATING_PR_ELIGIBLE_STATUSES as readonly string[]).includes(op.status)) {
+      return { ok: false, reason: 'ineligible_status', operation: { ...op } };
+    }
+
+    op.githubRequestPhase = 'creating_pr';
+    op.leaseExpiresAt = new Date(now + leaseSeconds * 1000).toISOString();
+    op.updatedAt = new Date(now).toISOString();
+    this.extendDeliveryClaimExpiryJson(tenantId, patchId, op.leaseExpiresAt);
+
+    const extend = input.reservationExtendSeconds ?? leaseSeconds;
+    this.extendLinkedQuotaReservationJson(
+      tenantId,
+      patchId,
+      extend,
+      op.reservationId,
+      op.periodStart,
+    );
+
+    this.save();
+    return { ok: true, operation: { ...op } };
+  }
+
+  releaseQuotaForFailedTerminalOperation(tenantId: string, patchId: string): void {
+    this.maybeReload();
+    const ops = this.ensureDeliveryOperationsMap();
+    const op = ops[patchId];
+    if (!op || op.tenantId !== tenantId) {
+      throw new Error(`Delivery operation not found for patch ${patchId}`);
+    }
+    if (op.status !== 'failed_terminal') {
+      throw new Error(
+        `Cannot release quota: delivery operation status is ${op.status}, expected failed_terminal`,
+      );
+    }
+    // M4/M5: full retain semantics — failed_terminal alone does not prove remote PR absence.
+    if (shouldRetainQuotaAgainstDeliveryOperation(op)) {
+      if (op.githubPrNumber != null) {
+        throw new Error(
+          'Cannot release quota: delivery operation records a GitHub PR number; hold until reconcile',
+        );
+      }
+      if (op.githubRequestPhase === 'creating_pr') {
+        throw new Error(
+          'Cannot release quota: GitHub create phase is still creating_pr; remote outcome unproven',
+        );
+      }
+      if (op.reconcileStatus === 'inconclusive') {
+        throw new Error(
+          'Cannot release quota: reconcile status is inconclusive; remote outcome unproven',
+        );
+      }
+      throw new Error(
+        'Cannot release quota: delivery operation still requires reservation retention',
+      );
+    }
+    if (!this.data.prQuotaReservations) {
+      this.save();
+      return;
+    }
+    for (const reservation of Object.values(this.data.prQuotaReservations)) {
+      if (
+        reservation.tenantId === tenantId &&
+        reservation.patchId === patchId &&
+        reservation.status === 'reserved'
+      ) {
+        reservation.status = 'released';
+      }
+    }
+    this.save();
   }
 
   saveScanResult(tenantId: string, repositoryId: string, result: RepositoryScanResult): void {

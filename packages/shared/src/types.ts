@@ -381,10 +381,72 @@ export interface DeliveryClaimRecord {
   id: string;
   tenantId: string;
   patchId: string;
+  /** Set when delivery claims are finding-scoped (migration 006+). */
+  findingId?: string;
   workerId: string;
   claimedAt: string;
   expiresAt: string;
   status: 'active' | 'released' | 'completed';
+}
+
+/** Durable GitHub delivery operation statuses (migration 006 stub + 007 enrichment). */
+export type DeliveryOperationStatus =
+  | 'claimed'
+  | 'remote_branch_ensured'
+  | 'remote_pr_opened'
+  | 'local_persisted'
+  | 'failed_needs_reconcile'
+  | 'failed_terminal'
+  | 'unresolved_manual_review';
+
+export type DeliveryReconcileStatus =
+  | 'none'
+  | 'matched'
+  | 'mismatched'
+  | 'not_found'
+  | 'auth_lost'
+  | 'inconclusive';
+
+export type DeliveryGithubRequestPhase =
+  | 'none'
+  | 'creating_branch'
+  | 'committing'
+  | 'creating_pr';
+
+/**
+ * Durable delivery operation row (schema 007+). Runtime writers land in S5.1+.
+ * Never implies automatic remote PR/branch deletion.
+ */
+export interface DeliveryOperationRecord {
+  id: string;
+  tenantId: string;
+  findingId: string;
+  patchId: string;
+  repositoryId: string;
+  /** Exact GitHub head branch name used for remote operations. */
+  branchName: string;
+  status: DeliveryOperationStatus;
+  githubPrNumber?: number;
+  githubPrUrl?: string;
+  commitSha?: string;
+  expectedCommitSha?: string;
+  lastError?: string;
+  lastErrorCode?: string;
+  workerId?: string;
+  leaseExpiresAt?: string;
+  attemptCount: number;
+  nextRetryAt?: string;
+  maxAttempts: number;
+  reconcileAttemptCount: number;
+  maxReconcileAttempts: number;
+  idempotencyKey: string;
+  githubInstallationId?: number;
+  reservationId?: string;
+  periodStart?: string;
+  reconcileStatus: DeliveryReconcileStatus;
+  githubRequestPhase: DeliveryGithubRequestPhase;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // Repository Scanning and Dependency Mapping Domain Types

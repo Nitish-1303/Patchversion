@@ -337,7 +337,7 @@ describe('deliverPullRequest patchId conflict + concurrency', () => {
     expect(prCreateCount).toBe(1);
   });
 
-  test('failed delivery releases claim so a retry can succeed', async () => {
+  test('ambiguous GitHub create failure releases claim but refuses blind PR retry', async () => {
     failNextPrCreate = true;
 
     await expect(orchestrator.deliverPullRequest(tenantId, patchIdA, userId)).rejects.toThrow();
@@ -346,12 +346,14 @@ describe('deliverPullRequest patchId conflict + concurrency', () => {
     expect(claimAfterFail).not.toBeNull();
     expect(claimAfterFail?.status).toBe('released');
 
-    const delivered = await orchestrator.deliverPullRequest(tenantId, patchIdA, userId);
-    expect(delivered.patchId).toBe(patchIdA);
-    expect(delivered.githubPrNumber).toBeGreaterThan(0);
+    const op = db.getDeliveryOperation?.(tenantId, patchIdA);
+    expect(op?.status).toBe('failed_needs_reconcile');
+    expect(op?.githubRequestPhase).toBe('creating_pr');
 
-    const claimAfterSuccess = db.getDeliveryClaim(tenantId, patchIdA);
-    expect(claimAfterSuccess?.status).toBe('completed');
-    expect(prCreateCount).toBe(1);
+    // S5.2: 5xx/timeouts after create POST are ambiguous — no blind second create (S5.4).
+    await expect(orchestrator.deliverPullRequest(tenantId, patchIdA, userId)).rejects.toThrow(
+      /awaiting reconciliation after an ambiguous GitHub create|refusing blind PR creation retry/i,
+    );
+    expect(prCreateCount).toBe(0);
   });
 });

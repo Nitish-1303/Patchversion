@@ -105,16 +105,16 @@ describe('PatchversionDatabase - Tenancy, Persistence and Security', () => {
     expect(claimed?.attempts).toBe(1);
 
     // Worker fails job with transient error -> retries scheduled with backoff
-    db.failJob(tenant.id, job.id, 'GitHub API 503 rate limit', true, 0);
+    db.failJob(tenant.id, job.id, 'GitHub API 503 rate limit', true, 0, 'worker_1');
     const updated = db.getJob(tenant.id, job.id);
     expect(updated?.status).toBe('queued');
     expect(updated?.error).toBe('GitHub API 503 rate limit');
 
     // Terminal failure on exhausted attempts
     db.claimNextJob(tenant.id, 'worker_1');
-    db.failJob(tenant.id, job.id, 'Permanent failure', true, 0);
+    db.failJob(tenant.id, job.id, 'Permanent failure', true, 0, 'worker_1');
     db.claimNextJob(tenant.id, 'worker_1');
-    db.failJob(tenant.id, job.id, 'Permanent failure', true, 0);
+    db.failJob(tenant.id, job.id, 'Permanent failure', true, 0, 'worker_1');
 
     const failedJob = db.getJob(tenant.id, job.id);
     expect(failedJob?.status).toBe('failed');

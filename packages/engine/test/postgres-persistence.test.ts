@@ -41,6 +41,8 @@ describe('PostgreSQL Persistence & State Migration', () => {
       'delivery_claims',
       'webhook_deliveries',
       'watch_targets',
+      'pr_quota_reservations',
+      'delivery_operations',
     ];
 
     for (const table of expectedTables) {
@@ -53,6 +55,9 @@ describe('PostgreSQL Persistence & State Migration', () => {
     expect(sql).toContain('github_repo_id BIGINT NOT NULL UNIQUE');
     expect(sql).toContain('uq_findings_tenant_repo_package_versions');
     expect(sql).toContain('token VARCHAR(128) NOT NULL UNIQUE');
+    expect(sql).toContain('uq_pull_requests_finding_id');
+    expect(sql).toContain('uq_delivery_claims_active_finding');
+    expect(sql).toContain('finding_id VARCHAR(128) NOT NULL REFERENCES findings(id) ON DELETE CASCADE');
   });
 
   test('migrateJsonToPostgres creates backup and executes transactional migration', async () => {

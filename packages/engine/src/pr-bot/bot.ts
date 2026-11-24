@@ -7,6 +7,7 @@ import {
   UnverifiableSite,
 } from '@patchversion/shared';
 import { StateStore } from '../state/store';
+import { embedPrIdentityMarker } from './identity-marker';
 
 /**
  * PR Bot: prepares local text artifacts for a proposed pull request.
@@ -18,6 +19,7 @@ import { StateStore } from '../state/store';
  * - Red-to-green proof artifact (designed for 60-second review)
  * - Coverage honesty block: "verified N of M; these K unverifiable"
  * - Confidence and what was NOT verified
+ * - S5.3: when delivery identity is supplied, a deterministic server-side marker
  *
  * Nothing is submitted to GitHub, and superseded PRs are not closed.
  */
@@ -31,14 +33,21 @@ export class PRBot {
   /**
    * Prepare a PR from a verified proof.
    * Returns the PreparedPR artifact only; it does not call the GitHub API.
+   *
+   * When `identity` is provided (delivery path), embed the canonical TryPatchBay
+   * marker generated from trusted tenant/patch IDs — never from user-supplied body text.
    */
   preparePR(
     change: ChangeRecord,
     impact: ImpactAnalysis,
     proof: ProofArtifact,
+    identity?: { tenantId: string; patchId: string },
   ): PreparedPR {
     const title = this.buildTitle(change, impact);
-    const body = this.buildBody(change, impact, proof);
+    let body = this.buildBody(change, impact, proof);
+    if (identity) {
+      body = embedPrIdentityMarker(body, identity.tenantId, identity.patchId);
+    }
     const branch = this.buildBranchName(change);
 
     const pr: PreparedPR = {
