@@ -107,21 +107,38 @@ export async function handleGitHubWebhookHttp(options: {
 
   const prior =
     typeof db.getWebhookDelivery === 'function' ? await db.getWebhookDelivery(deliveryId) : null;
+  let shouldProcess = false;
   if (prior) {
     if (conflictsWithPrior(prior.signature)) return payloadConflict();
-    return { status: 200, body: { message: 'Delivery already processed' } };
+    if (prior.status === 'processed') {
+      return { status: 200, body: { message: 'Delivery already processed' } };
+    }
+    if (prior.status === 'pending') {
+      return { status: 202, body: { message: 'Delivery processing in progress' } };
+    }
+    if (prior.status === 'failed' && db.retryWebhookDelivery) {
+      const retried = await db.retryWebhookDelivery(deliveryId);
+      shouldProcess = retried;
+    }
+  } else {
+    shouldProcess = await db.recordWebhookDelivery(deliveryId, event, sigMaterial);
   }
 
-  const isNew = await db.recordWebhookDelivery(deliveryId, event, sigMaterial);
-  if (!isNew) {
+  if (!prior && !shouldProcess) {
     const raced =
       typeof db.getWebhookDelivery === 'function' ? await db.getWebhookDelivery(deliveryId) : null;
     if (raced && conflictsWithPrior(raced.signature)) return payloadConflict();
-    return { status: 200, body: { message: 'Delivery already processed' } };
+    if (raced?.status === 'processed') {
+      return { status: 200, body: { message: 'Delivery already processed' } };
+    }
+    return { status: 202, body: { message: 'Delivery processing in progress' } };
   }
 
   try {
     const result = await processVerifiedGitHubWebhook({ db, event, payload });
+    if (db.markWebhookDeliveryProcessed) {
+      await db.markWebhookDeliveryProcessed(deliveryId);
+    }
     return {
       status: 200,
       body: {
@@ -133,6 +150,9 @@ export async function handleGitHubWebhookHttp(options: {
       },
     };
   } catch (err) {
+    if (db.markWebhookDeliveryFailed) {
+      await db.markWebhookDeliveryFailed(deliveryId);
+    }
     return {
       status: 500,
       body: {

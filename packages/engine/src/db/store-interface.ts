@@ -200,6 +200,9 @@ export interface IPersistenceStore {
     signature: string;
     status: string;
   } | null;
+  markWebhookDeliveryProcessed?(deliveryId: string): Promise<boolean> | boolean;
+  markWebhookDeliveryFailed?(deliveryId: string): Promise<boolean> | boolean;
+  retryWebhookDelivery?(deliveryId: string): Promise<boolean> | boolean;
 
   // Jobs — tenant ownership required (no job-id-only auth)
   claimNextJob(tenantId: string, workerId: string): Promise<JobRecord | null> | JobRecord | null;

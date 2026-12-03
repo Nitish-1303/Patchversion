@@ -59,6 +59,9 @@ export const CANONICAL_TABLES = [
   'pull_requests',
   'onboarding_states',
   'delivery_claims',
+  'pr_quota_reservations',
+  'delivery_operations',
+  'upstream_changes',
   'webhook_deliveries',
   'watch_targets',
   'rate_limits',
@@ -147,6 +150,15 @@ export async function runMigrations(
   customDir?: string,
 ): Promise<MigrationReport> {
   const files = loadMigrationFiles(customDir);
+  const seenVersions = new Set<string>();
+  for (const migration of files) {
+    if (seenVersions.has(migration.version)) {
+      throw new Error(
+        `Duplicate migration version ${migration.version}: migration filenames must use one canonical numeric sequence`,
+      );
+    }
+    seenVersions.add(migration.version);
+  }
   const client = await pool.connect();
 
   try {

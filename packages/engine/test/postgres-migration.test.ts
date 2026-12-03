@@ -35,6 +35,22 @@ describe('PostgreSQL Versioned Schema Migrations & Advisory Locking', () => {
     expect(githubHardening?.name).toBe('github_hardening');
     expect(githubHardening?.sql).toContain('CREATE TABLE IF NOT EXISTS oauth_states');
     expect(githubHardening?.sql).toContain('last_event_at');
+
+    expect(files.map((f) => f.version)).toEqual([
+      '001',
+      '002',
+      '003',
+      '004',
+      '005',
+      '006',
+      '007',
+      '008',
+      '009',
+    ]);
+    expect(files.find((f) => f.version === '006')?.name).toBe('hardened_security_definer_search_path');
+    expect(files.find((f) => f.version === '007')?.name).toBe('finding_delivery_and_quota');
+    expect(files.find((f) => f.version === '008')?.name).toBe('delivery_operations_durable');
+    expect(files.find((f) => f.version === '009')?.name).toBe('upstream_change_ingestion');
   });
 
   test('runMigrations acquires advisory lock, applies pending migrations, and records migration history', async () => {

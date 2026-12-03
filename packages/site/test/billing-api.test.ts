@@ -1,6 +1,18 @@
 /**
  * @jest-environment node
  */
+jest.mock('../src/app/api/backend', () => {
+  const actual = jest.requireActual('../src/app/api/backend');
+  return {
+    ...actual,
+    getAuthContext: jest.fn(async () => ({
+      tenant: { id: 'tenant-test-123', name: 'Test Tenant', plan: 'developer' },
+      user: { id: 'user-test-123', tenantId: 'tenant-test-123', email: 'test@example.com', role: 'owner' },
+      session: { id: 'session-test-123', userId: 'user-test-123', tenantId: 'tenant-test-123' },
+    })),
+  };
+});
+
 import { GET as getCheckout, POST as postCheckout } from '../src/app/api/billing/checkout/route';
 import { POST as postWebhook } from '../src/app/api/billing/webhook/route';
 import { GET as getPaypal, POST as postPaypal } from '../src/app/api/billing/paypal/route';

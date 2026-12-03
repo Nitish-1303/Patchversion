@@ -64,7 +64,22 @@ export class EvidenceBundleManager {
    * Computes the canonical tamper-evident hash for a manifest.
    */
   static computeManifestHash(manifestWithoutHash: Omit<EvidenceManifest, 'tamperEvidentHash'>): string {
-    const canonicalJson = JSON.stringify(manifestWithoutHash, Object.keys(manifestWithoutHash).sort());
+    const canonicalize = (value: unknown): unknown => {
+      if (Array.isArray(value)) {
+        return value.map(canonicalize);
+      }
+      if (value !== null && typeof value === 'object') {
+        const record = value as Record<string, unknown>;
+        return Object.keys(record).sort().reduce<Record<string, unknown>>((result, key) => {
+          if (record[key] !== undefined) {
+            result[key] = canonicalize(record[key]);
+          }
+          return result;
+        }, {});
+      }
+      return value;
+    };
+    const canonicalJson = JSON.stringify(canonicalize(manifestWithoutHash));
     return crypto.createHash('sha256').update(canonicalJson).digest('hex');
   }
 

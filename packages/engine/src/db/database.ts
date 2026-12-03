@@ -1189,7 +1189,7 @@ export class PatchversionDatabase implements IPersistenceStore {
       event,
       signature,
       processedAt: new Date().toISOString(),
-      status: 'processed',
+      status: 'pending',
     };
     this.data.webhookDeliveries[deliveryId] = record;
     this.save();
@@ -1211,6 +1211,34 @@ export class PatchversionDatabase implements IPersistenceStore {
       signature: row.signature,
       status: row.status,
     };
+  }
+
+  markWebhookDeliveryProcessed(deliveryId: string): boolean {
+    this.maybeReload();
+    const row = this.data.webhookDeliveries[deliveryId];
+    if (!row) return false;
+    row.status = 'processed';
+    row.processedAt = new Date().toISOString();
+    this.save();
+    return true;
+  }
+
+  markWebhookDeliveryFailed(deliveryId: string): boolean {
+    this.maybeReload();
+    const row = this.data.webhookDeliveries[deliveryId];
+    if (!row) return false;
+    row.status = 'failed';
+    this.save();
+    return true;
+  }
+
+  retryWebhookDelivery(deliveryId: string): boolean {
+    this.maybeReload();
+    const row = this.data.webhookDeliveries[deliveryId];
+    if (!row || row.status === 'processed') return false;
+    row.status = 'pending';
+    this.save();
+    return true;
   }
 
   // --- Package Watch Targets ---

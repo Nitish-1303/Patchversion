@@ -7,8 +7,39 @@ describe('ReadinessEvaluator - Authoritative Production & Staging Readiness Mode
   const repoRoot = path.resolve(__dirname, '../../..');
 
   test('evaluates current repository baseline accurately with explicit BLOCKED and NOT_RUN states', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readiness-baseline-'));
+    const lodashDir = path.join(tmpDir, 'runs', 'lodash-4-migration');
+    fs.mkdirSync(lodashDir, { recursive: true });
+    fs.writeFileSync(path.join(lodashDir, 'proof.json'), '{"id":"lodash-proof"}', 'utf8');
+    const { EvidenceBundleManager } = require('../src/evidence/evidence-bundle');
+    EvidenceBundleManager.writeManifest(
+      lodashDir,
+      {
+        runId: 'run_lodash_baseline',
+        sourceRevision: '38b129ce8524face42de9c2fb49e56f63a9d24ea',
+        targetRepo: { id: 'repo_lodash', fullName: 'external-org/lodash-fixture' },
+        dependency: { packageName: 'lodash', fromVersion: '3.10.1', toVersion: '4.17.21' },
+        execution: {
+          providerName: 'local-process',
+          isolationType: 'local-process',
+          command: 'npm test',
+          exitCodes: { baseline: 0, red: 1, green: 0 },
+          startedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          durationMs: 1000,
+        },
+        patch: {
+          generatedFiles: ['index.js'],
+          sha256: 'lodash-proof',
+          patchType: 'deterministic-ast',
+        },
+      },
+      ['proof.json'],
+    );
+
+    try {
     const evaluator = new ReadinessEvaluator({
-      repoRoot,
+      repoRoot: tmpDir,
       gitCommitSha: '38b129ce8524face42de9c2fb49e56f63a9d24ea',
       gitBranch: 'fix/tenant-repo-lookup-and-github-scan',
       livePostgresTested: false,
@@ -40,6 +71,9 @@ describe('ReadinessEvaluator - Authoritative Production & Staging Readiness Mode
 
     const lodashGate = report.gates.find(g => g.name.includes('Lodash'));
     expect(lodashGate?.state).toBe('PASS');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test('missing or invalid evidence directory results in FAIL for migration gate', () => {
@@ -62,12 +96,39 @@ describe('ReadinessEvaluator - Authoritative Production & Staging Readiness Mode
 
   test('qualifying live PostgreSQL and isolated provider elevates staging readiness', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'readiness-qualified-'));
+    const lodashDir = path.join(tmpDir, 'runs', 'lodash-4-migration');
+    fs.mkdirSync(lodashDir, { recursive: true });
+    fs.writeFileSync(path.join(lodashDir, 'proof.json'), '{"id":"lodash-qualified"}', 'utf8');
     const secondEvidenceDir = path.join(tmpDir, 'second-proof');
     fs.mkdirSync(secondEvidenceDir, { recursive: true });
 
     // Mock an external independent evidence bundle
     fs.writeFileSync(path.join(secondEvidenceDir, 'proof.json'), '{"test":"ok"}', 'utf8');
     const { EvidenceBundleManager } = require('../src/evidence/evidence-bundle');
+    EvidenceBundleManager.writeManifest(
+      lodashDir,
+      {
+        runId: 'run_lodash_qualified',
+        sourceRevision: '38b129ce8524face42de9c2fb49e56f63a9d24ea',
+        targetRepo: { id: 'repo_lodash', fullName: 'external-org/lodash-fixture' },
+        dependency: { packageName: 'lodash', fromVersion: '3.10.1', toVersion: '4.17.21' },
+        execution: {
+          providerName: 'microvm-worker',
+          isolationType: 'microvm',
+          command: 'npm test',
+          exitCodes: { baseline: 0, red: 1, green: 0 },
+          startedAt: new Date().toISOString(),
+          completedAt: new Date().toISOString(),
+          durationMs: 1000,
+        },
+        patch: {
+          generatedFiles: ['index.js'],
+          sha256: 'lodash-qualified',
+          patchType: 'deterministic-ast',
+        },
+      },
+      ['proof.json'],
+    );
     EvidenceBundleManager.writeManifest(
       secondEvidenceDir,
       {
@@ -95,7 +156,7 @@ describe('ReadinessEvaluator - Authoritative Production & Staging Readiness Mode
 
     try {
       const evaluator = new ReadinessEvaluator({
-        repoRoot,
+        repoRoot: tmpDir,
         gitCommitSha: '38b129ce8524face42de9c2fb49e56f63a9d24ea',
         gitBranch: 'fix/tenant-repo-lookup-and-github-scan',
         livePostgresTested: true,

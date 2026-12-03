@@ -354,7 +354,7 @@ export interface WebhookDeliveryRecord {
   event: string;
   signature: string;
   processedAt: string;
-  status: 'processed' | 'ignored' | 'failed';
+  status: 'pending' | 'processed' | 'ignored' | 'failed';
 }
 export interface OAuthStateRecord {
   id: string;

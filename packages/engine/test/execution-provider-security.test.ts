@@ -6,6 +6,7 @@ import {
   LocalTrustedFixtureProvider,
   ProductionIsolatedExecutionProvider,
   createJobSignature,
+  createArtifactsSignature,
   ExecutionJob,
   verifyArtifactsSignature,
 } from '../src/sandbox/execution-provider';
@@ -328,5 +329,12 @@ describe('Phase 5 Security Acceptance Tests - Execution Provider Isolation & Inv
     // Tampered stdout invalidates signature
     const tamperedArtifacts = { ...artifacts, stdout: artifacts.stdout + '\n// injected malicious output' };
     expect(verifyArtifactsSignature(tamperedArtifacts, signingSecret)).toBe(false);
+
+    expect(verifyArtifactsSignature({ ...artifacts, stderr: 'injected stderr' }, signingSecret)).toBe(false);
+    expect(verifyArtifactsSignature({
+      ...artifacts,
+      artifactHashes: { ...artifacts.artifactHashes, 'package.json': '0'.repeat(64) },
+    }, signingSecret)).toBe(false);
+    expect(verifyArtifactsSignature({ ...artifacts, producedAt: '2026-12-03T00:00:00.000Z' }, signingSecret)).toBe(false);
   });
 });
