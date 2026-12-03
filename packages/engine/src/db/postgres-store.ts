@@ -1959,8 +1959,10 @@ export class PostgresStore implements IPersistenceStore {
 
       // Insert or update if expired or released
       const claimRes = await client.query(
-        `INSERT INTO delivery_claims (id, tenant_id, patch_id, worker_id, claimed_at, expires_at, status)
-         VALUES ($1, $2, $3, $4, $5, $6, 'active')
+        `INSERT INTO delivery_claims (id, tenant_id, patch_id, worker_id, claimed_at, expires_at, status, finding_id)
+         SELECT $1::varchar, p.tenant_id, p.id, $4::text, $5::timestamptz, $6::timestamptz, 'active', p.finding_id
+         FROM patches p
+         WHERE p.id = $3 AND p.tenant_id = $2
          ON CONFLICT (patch_id) DO UPDATE SET
            worker_id = EXCLUDED.worker_id,
            claimed_at = EXCLUDED.claimed_at,
