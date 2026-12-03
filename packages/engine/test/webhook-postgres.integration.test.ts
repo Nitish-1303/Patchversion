@@ -90,7 +90,7 @@ describeLive('Webhook PostgreSQL persistence + concurrency (Phase 1B.2)', () => 
     expect(row).not.toBeNull();
     expect(row?.signature).toBe('sig-first');
     expect(row?.event).toBe('ping');
-    expect(row?.status).toBe('processed');
+    expect(row?.status).toBe('pending');
   });
 
   test('schema enforces UNIQUE(delivery_id) under concurrent inserts', async () => {
@@ -130,7 +130,9 @@ describeLive('Webhook PostgreSQL persistence + concurrency (Phase 1B.2)', () => 
       (r) => r.status === 200 && (r.body as { status?: string }).status === 'accepted',
     );
     const duplicates = results.filter(
-      (r) => r.status === 200 && (r.body as { message?: string }).message === 'Delivery already processed',
+      (r) =>
+        (r.status === 200 && (r.body as { message?: string }).message === 'Delivery already processed') ||
+        (r.status === 202 && (r.body as { message?: string }).message === 'Delivery processing in progress'),
     );
     expect(accepted.length).toBe(1);
     expect(duplicates.length).toBe(7);
@@ -198,6 +200,8 @@ describeLive('Webhook PostgreSQL persistence + concurrency (Phase 1B.2)', () => 
     });
     expect(conflict.status).toBe(409);
     expect((conflict.body as { code?: string }).code).toBe('WEBHOOK_PAYLOAD_CONFLICT');
+
+    await store.markWebhookDeliveryProcessed(deliveryId);
 
     const same = await handleGitHubWebhookHttp({
       rawBody: bodyA,
