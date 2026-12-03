@@ -1,4 +1,5 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { getAuthContext } from '@/app/api/backend';
 
 interface CheckoutRequestBody {
   plan?: string;
@@ -19,6 +20,14 @@ const PLAN_PRICES: Record<Plan, { name: string; amountCents: number }> = {
 
 export async function POST(req: Request) {
   try {
+    const auth = await getAuthContext(req as unknown as NextRequest);
+    if (!auth?.tenant?.id) {
+      return NextResponse.json(
+        { ok: false, error: 'Authentication required to start checkout' },
+        { status: 401 },
+      );
+    }
+
     let body: CheckoutRequestBody = {};
     try {
       body = await req.json();
@@ -69,10 +78,8 @@ export async function POST(req: Request) {
         params.append('line_items[0][price_data][unit_amount]', String(PLAN_PRICES[plan].amountCents));
         params.append('line_items[0][price_data][recurring][interval]', 'month');
         params.append('line_items[0][quantity]', '1');
-        if (body.tenantId) {
-          params.append('client_reference_id', body.tenantId);
-          params.append('metadata[tenant_id]', body.tenantId);
-        }
+        params.append('client_reference_id', auth.tenant.id);
+        params.append('metadata[tenant_id]', auth.tenant.id);
         params.append('metadata[plan]', plan);
 
         const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {

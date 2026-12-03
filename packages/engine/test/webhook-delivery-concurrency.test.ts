@@ -15,6 +15,7 @@ import {
 } from '../src/github/webhook-security';
 import { handleGitHubWebhookHttp } from '../src/github/webhook-http-handler';
 import { verifyGitHubWebhookSignature } from '../src/github/webhook-verifier';
+import { processVerifiedGitHubWebhook } from '../src/github/webhook-processor';
 
 const SECRET = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
 
@@ -76,9 +77,7 @@ describe('webhook delivery store + concurrency (Phase 1B.2)', () => {
     );
 
     const accepted = results.filter((r) => r.status === 200 && (r.body as { status?: string }).status === 'accepted');
-    const duplicates = results.filter(
-      (r) => r.status === 200 && (r.body as { message?: string }).message === 'Delivery already processed',
-    );
+    const duplicates = results.filter((r) => r.status === 202);
     expect(accepted.length).toBe(1);
     expect(duplicates.length).toBe(7);
     expect(db.getWebhookDelivery(deliveryId)).not.toBeNull();
@@ -116,6 +115,7 @@ describe('webhook delivery store + concurrency (Phase 1B.2)', () => {
     const bodyB = Buffer.from(JSON.stringify({ zen: 'legacy-b' }), 'utf8');
     // Simulate pre-SoT row that stored only the raw signature header.
     expect(db.recordWebhookDelivery(deliveryId, 'ping', sign(bodyA))).toBe(true);
+    expect(db.markWebhookDeliveryProcessed(deliveryId)).toBe(true);
 
     const conflict = await handleGitHubWebhookHttp({
       rawBody: bodyB,
@@ -172,5 +172,189 @@ describe('webhook delivery store + concurrency (Phase 1B.2)', () => {
     });
     expect(retry.status).toBe(200);
     expect((retry.body as { message?: string }).message).toBe('Delivery already processed');
+  });
+
+  test('failed delivery remains retryable instead of being permanently processed', async () => {
+    const deliveryId = 'failed-retry';
+    const rawBody = Buffer.from(JSON.stringify({ zen: 'retry-failed' }), 'utf8');
+    const headers = {
+      'x-github-delivery': deliveryId,
+      'x-hub-signature-256': sign(rawBody),
+      'x-github-event': 'ping',
+    };
+
+    expect(db.recordWebhookDelivery(deliveryId, 'ping', encodeGitHubWebhookDeliverySignature(sign(rawBody), hashGitHubWebhookPayload(rawBody)))).toBe(true);
+    expect(db.markWebhookDeliveryFailed(deliveryId)).toBe(true);
+
+    const retry = await handleGitHubWebhookHttp({
+      rawBody,
+      headers,
+      webhookSecret: SECRET,
+      db,
+    });
+
+    expect(retry.status).toBe(200);
+    expect((retry.body as { status?: string }).status).toBe('accepted');
+    expect(db.getWebhookDelivery(deliveryId)?.status).toBe('processed');
+  });
+
+  test('check_run mutation rejects a sibling repository in the same tenant', async () => {
+    const tenant = db.createTenant('Webhook Tenant');
+    const inst = db.saveInstallation(tenant.id, 7001, 'acme');
+    const repo = db.saveRepository(tenant.id, inst.id, {
+      githubRepoId: 700101,
+      fullName: 'acme/service',
+      owner: 'acme',
+      name: 'service',
+      defaultBranch: 'main',
+      isPrivate: false,
+    });
+    const finding = db.saveFinding(tenant.id, repo.id, {
+      packageName: 'lodash',
+      fromVersion: '3.10.1',
+      toVersion: '4.17.21',
+      isBreaking: true,
+      status: 'open',
+      changeRecord: {
+        id: 'change_webhook_repo',
+        packageName: 'lodash',
+        ecosystem: 'npm',
+        fromVersion: '3.10.1',
+        toVersion: '4.17.21',
+        detectedAt: new Date().toISOString(),
+        source: 'registry',
+        sourceUrl: 'https://registry.npmjs.org/lodash',
+        rawNotes: 'Breaking lodash change',
+        classification: { isBreaking: true, confidence: 1, affectedExports: [], reason: 'breaking' },
+        severity: 'breaking',
+      },
+      impactAnalysis: {
+        changeId: 'change_webhook_repo',
+        repoId: repo.id,
+        affectedCallSites: [],
+        unaffectedCallSites: [],
+        potentialCallSites: [],
+        coveragePercent: 100,
+        analyzedAt: new Date().toISOString(),
+      },
+    });
+    const patch = db.savePatch(tenant.id, finding.id, '--- a/src/index.js\n+++ b/src/index.js');
+    db.saveValidation(tenant.id, patch.id, {
+      status: 'passed',
+      executionLogs: 'fixture validation passed',
+      durationMs: 10,
+    });
+    const user = db.createUser(tenant.id, 'reviewer@example.com');
+    const approval = db.approvePatch(tenant.id, patch.id, user.id, patch.diffHash);
+    db.savePullRequest(tenant.id, {
+      repositoryId: repo.id,
+      findingId: finding.id,
+      patchId: patch.id,
+      approvalId: approval.id,
+      githubPrNumber: 42,
+      githubPrUrl: 'https://github.com/acme/service/pull/42',
+      branchName: 'patchversion/lodash',
+      commitSha: 'trusted_commit_sha',
+      isDraft: true,
+    });
+
+    const mismatch = await processVerifiedGitHubWebhook({
+      db,
+      event: 'check_run',
+      payload: {
+        action: 'completed',
+        installation: { id: 7001 },
+        repository: { id: 700102, full_name: 'acme/sibling' },
+        check_run: {
+          id: 9001,
+          name: 'CI',
+          head_sha: 'trusted_commit_sha',
+          conclusion: 'success',
+          html_url: 'https://github.com/acme/sibling/actions/runs/9001',
+          completed_at: new Date().toISOString(),
+        },
+      },
+    });
+
+    expect(mismatch.handled).toBe(false);
+    expect(mismatch.ignoredReason).toBe('repository_mismatch');
+  });
+
+  test('pull_request mutation rejects the wrong PR number', async () => {
+    const tenant = db.createTenant('PR Tenant');
+    const inst = db.saveInstallation(tenant.id, 7002, 'acme');
+    const repo = db.saveRepository(tenant.id, inst.id, {
+      githubRepoId: 700202,
+      fullName: 'acme/service',
+      owner: 'acme',
+      name: 'service',
+      defaultBranch: 'main',
+      isPrivate: false,
+    });
+    const finding = db.saveFinding(tenant.id, repo.id, {
+      packageName: 'lodash',
+      fromVersion: '3.10.1',
+      toVersion: '4.17.21',
+      isBreaking: true,
+      status: 'open',
+      changeRecord: {
+        id: 'change_webhook_pr',
+        packageName: 'lodash',
+        ecosystem: 'npm',
+        fromVersion: '3.10.1',
+        toVersion: '4.17.21',
+        detectedAt: new Date().toISOString(),
+        source: 'registry',
+        sourceUrl: 'https://registry.npmjs.org/lodash',
+        rawNotes: 'Breaking lodash change',
+        classification: { isBreaking: true, confidence: 1, affectedExports: [], reason: 'breaking' },
+        severity: 'breaking',
+      },
+      impactAnalysis: {
+        changeId: 'change_webhook_pr',
+        repoId: repo.id,
+        affectedCallSites: [],
+        unaffectedCallSites: [],
+        potentialCallSites: [],
+        coveragePercent: 100,
+        analyzedAt: new Date().toISOString(),
+      },
+    });
+    const patch = db.savePatch(tenant.id, finding.id, 'diff');
+    db.saveValidation(tenant.id, patch.id, {
+      status: 'passed',
+      executionLogs: 'fixture validation passed',
+      durationMs: 10,
+    });
+    const user = db.createUser(tenant.id, 'reviewer2@example.com');
+    const approval = db.approvePatch(tenant.id, patch.id, user.id, patch.diffHash);
+    db.savePullRequest(tenant.id, {
+      repositoryId: repo.id,
+      findingId: finding.id,
+      patchId: patch.id,
+      approvalId: approval.id,
+      githubPrNumber: 43,
+      githubPrUrl: 'https://github.com/acme/service/pull/43',
+      branchName: 'patchversion/lodash',
+      commitSha: 'pr_commit_sha',
+    });
+
+    const mismatch = await processVerifiedGitHubWebhook({
+      db,
+      event: 'pull_request',
+      payload: {
+        action: 'closed',
+        installation: { id: 7002 },
+        repository: { id: 700202, full_name: 'acme/service' },
+        pull_request: {
+          number: 44,
+          head: { sha: 'pr_commit_sha' },
+          merged: true,
+        },
+      },
+    });
+
+    expect(mismatch.handled).toBe(false);
+    expect(mismatch.ignoredReason).toBe('pull_request_mismatch');
   });
 });

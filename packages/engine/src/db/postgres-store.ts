@@ -1816,7 +1816,7 @@ export class PostgresStore implements IPersistenceStore {
       delivery_blocked_reason?: string;
       created_at: string;
       updated_at: string;
-    }>('SELECT * FROM pull_requests WHERE commit_sha = ', [commitSha]);
+    }>('SELECT * FROM pull_requests WHERE commit_sha = $1', [commitSha]);
     if (!rows[0]) return null;
     const p = rows[0];
     return {
@@ -1840,7 +1840,10 @@ export class PostgresStore implements IPersistenceStore {
   }
 
   async updatePullRequestStatus(tenantId: string, id: string, status: 'open' | 'merged' | 'closed'): Promise<boolean> {
-    const res = await this.query('UPDATE pull_requests SET status = , updated_at = NOW() WHERE tenant_id =  AND id = ', [status, tenantId, id]);
+    const res = await this.query(
+      'UPDATE pull_requests SET status = $1, updated_at = NOW() WHERE tenant_id = $2 AND id = $3',
+      [status, tenantId, id],
+    );
     return Boolean((res as unknown as { rowCount?: number })?.rowCount);
   }
 
@@ -2178,7 +2181,7 @@ export class PostgresStore implements IPersistenceStore {
     const now = new Date().toISOString();
     const res = await this.pool.query(
       `INSERT INTO webhook_deliveries (id, delivery_id, event, signature, processed_at, status)
-       VALUES ($1, $2, $3, $4, $5, 'processed')
+       VALUES ($1, $2, $3, $4, $5, 'pending')
        ON CONFLICT (delivery_id) DO NOTHING
        RETURNING id`,
       [id, deliveryId, event, signature, now],
@@ -2204,6 +2207,31 @@ export class PostgresStore implements IPersistenceStore {
       signature: rows[0].signature,
       status: rows[0].status,
     };
+  }
+
+  async markWebhookDeliveryProcessed(deliveryId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE webhook_deliveries SET status = 'processed', processed_at = NOW() WHERE delivery_id = $1`,
+      [deliveryId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async markWebhookDeliveryFailed(deliveryId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE webhook_deliveries SET status = 'failed' WHERE delivery_id = $1`,
+      [deliveryId],
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+
+  async retryWebhookDelivery(deliveryId: string): Promise<boolean> {
+    const res = await this.pool.query(
+      `UPDATE webhook_deliveries SET status = 'pending'
+       WHERE delivery_id = $1 AND status <> 'processed'`,
+      [deliveryId],
+    );
+    return (res.rowCount ?? 0) > 0;
   }
 
   async isWebhookProcessed(deliveryId: string): Promise<boolean> {

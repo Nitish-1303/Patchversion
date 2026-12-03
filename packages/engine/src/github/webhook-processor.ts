@@ -17,6 +17,33 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+async function matchesStoredRepository(
+  db: IPersistenceStore,
+  tenantId: string,
+  repositoryId: string,
+  payload: Record<string, unknown>,
+): Promise<boolean> {
+  const webhookRepository = asRecord(payload.repository);
+  const webhookRepositoryId = typeof webhookRepository?.id === 'number'
+    ? webhookRepository.id
+    : typeof webhookRepository?.id === 'string'
+      ? webhookRepository.id
+      : null;
+  const webhookFullName = typeof webhookRepository?.full_name === 'string'
+    ? webhookRepository.full_name
+    : null;
+  const storedRepository = await db.getRepository(tenantId, repositoryId);
+  if (!storedRepository) return false;
+  if (webhookRepositoryId !== null && Number(webhookRepositoryId) !== storedRepository.githubRepoId) {
+    return false;
+  }
+  if (webhookFullName !== null &&
+      webhookFullName.toLowerCase() !== storedRepository.fullName.toLowerCase()) {
+    return false;
+  }
+  return webhookRepositoryId !== null || webhookFullName !== null;
+}
+
 export async function processVerifiedGitHubWebhook(options: {
   db: IPersistenceStore;
   event: string;
@@ -98,6 +125,9 @@ export async function processVerifiedGitHubWebhook(options: {
     if (!inst || inst.tenantId !== pr.tenantId) {
       return { handled: false, ignoredReason: 'installation_tenant_mismatch' };
     }
+    if (!(await matchesStoredRepository(db, pr.tenantId, pr.repositoryId, payload))) {
+      return { handled: false, ignoredReason: 'repository_mismatch' };
+    }
     const conclusion = typeof node.conclusion === 'string' ? node.conclusion : '';
     const status = conclusion === 'success' ? 'passed' : 'failed';
     await db.saveValidation(pr.tenantId, pr.patchId, {
@@ -146,6 +176,15 @@ export async function processVerifiedGitHubWebhook(options: {
     const prInst = await db.getInstallationByGithubId(githubInstallationId);
     if (!prInst || prInst.tenantId !== pr.tenantId) {
       return { handled: false, ignoredReason: 'installation_tenant_mismatch' };
+    }
+    if (!(await matchesStoredRepository(db, pr.tenantId, pr.repositoryId, payload))) {
+      return { handled: false, ignoredReason: 'repository_mismatch' };
+    }
+    const payloadNumber = typeof prPayload?.number === 'number'
+      ? prPayload.number
+      : null;
+    if (payloadNumber !== null && payloadNumber !== pr.githubPrNumber) {
+      return { handled: false, ignoredReason: 'pull_request_mismatch' };
     }
     const status = prPayload?.merged ? 'merged' : 'closed';
     await db.updatePullRequestStatus(pr.tenantId, pr.id, status);
