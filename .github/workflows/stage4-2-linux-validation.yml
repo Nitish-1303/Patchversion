@@ -1,0 +1,117 @@
+name: Stage 4.2 Core Linux Multi-UID Validation
+
+on:
+  push:
+    branches:
+      - 'ci/stage4-2-linux-validation'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stage4-2-core-${{ github.ref }}
+  cancel-in-progress: false
+
+# Initial CORE CI scope only:
+# - Covers PRE-02, PRE-04, FS-01..07, DIR-01..02, FD-01, LOWD-01A/B-1/B-2,
+#   PEER-02/03/04A/04B, and core Jest suites without weakening assertions.
+# - Excludes rootless Docker, AppArmor profile installation, cgroup delegation,
+#   systemd user services, and LIFE-01/LIFE-02 lifecycle tests (which follow the
+#   corrected global-epoch model on a dedicated persistent VM).
+# - Partial Linux CI evidence only; does NOT alter isQualifiedIsolationActive() === false
+#   or RECORDED_IMAGE_DIGEST === null, and is NOT a full Stage 4.2 PASS.
+
+jobs:
+  stage4-2-core-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout dedicated branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js v22.22.1 (ABI 127)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22.22.1'
+          cache: npm
+
+      - name: Install dependencies cleanly
+        run: npm ci
+
+      - name: Build shared and engine closures and typecheck engine
+        run: |
+          npm run build -w @patchversion/shared
+          npm run build -w @patchversion/engine
+          npm run typecheck -w @patchversion/engine
+
+      - name: Verify fail-closed isolation gates in compiled output
+        run: |
+          node -e "
+            const assert = require('assert');
+            const pa = require('./packages/engine/dist/sandbox/provider-adapter.js');
+            const ic = require('./packages/engine/dist/sandbox/isolation-contract.js');
+            assert.strictEqual(process.versions.modules, '127');
+            assert.strictEqual(pa.isQualifiedIsolationActive(), false);
+            assert.strictEqual(ic.RECORDED_IMAGE_DIGEST, null);
+            console.log('GATE_OK', { abi: process.versions.modules, qualified: pa.isQualifiedIsolationActive(), digest: ic.RECORDED_IMAGE_DIGEST });
+          "
+
+      - name: Run core Stage 4.2 Jest suites
+        run: |
+          npx --workspace=@patchversion/engine jest --runInBand \
+            test/oci-broker-store.test.ts \
+            test/oci-runtime-broker.test.ts \
+            test/oci-worker-broker-cutover.test.ts
+
+      - name: Provision multi-UID identities and read-only runtime tree
+        run: |
+          set -euo pipefail
+          sudo groupadd -g 2100 tpb-workers
+          sudo groupadd -g 2101 tpb-broker
+          sudo groupadd -g 2201 tpb-worker-1
+          sudo groupadd -g 2202 tpb-worker-2
+          sudo groupadd -g 2299 tpb-rogue-member
+          sudo groupadd -g 2298 tpb-outsider
+
+          sudo useradd -M -u 2101 -g 2101 -s /usr/sbin/nologin tpb-broker
+          sudo useradd -M -u 2201 -g 2201 -G 2100 -s /usr/sbin/nologin tpb-worker-1
+          sudo useradd -M -u 2202 -g 2202 -G 2100 -s /usr/sbin/nologin tpb-worker-2
+          sudo useradd -M -u 2299 -g 2299 -G 2100 -s /usr/sbin/nologin tpb-rogue-member
+          sudo useradd -M -u 2298 -g 2298 -s /usr/sbin/nologin tpb-outsider
+
+          sudo usermod --add-subuids 300000-365535 --add-subgids 300000-365535 tpb-broker
+
+          sudo rm -rf /opt/tpb/stage4-2 /var/lib/tpb /run/tpb /tmp/stage4-2-evidence
+          sudo install -d -m 0755 -o root -g root /opt/tpb/stage4-2
+          sudo cp -a packages/engine/dist packages/engine/package.json /opt/tpb/stage4-2/
+          sudo mkdir -p /opt/tpb/stage4-2/node_modules/@patchversion
+          sudo cp -a node_modules/fs-ext-extra-prebuilt node_modules/nan node_modules/diff /opt/tpb/stage4-2/node_modules/
+          sudo cp -a packages/shared /opt/tpb/stage4-2/node_modules/@patchversion/shared
+          sudo chmod -R a+rX,go-w /opt/tpb/stage4-2
+
+          sudo install -d -m 0755 -o root -g root /var/lib/tpb /var/lib/tpb/keys /var/lib/tpb/worker-keys
+          sudo install -d -m 0700 -o 2101 -g 2101 /var/lib/tpb/state
+          sudo install -d -m 0755 -o root -g root /run/tpb
+          sudo install -d -m 02710 -o 2101 -g 2100 /run/tpb/sock
+          sudo install -d -m 0755 -o root -g root /tmp/stage4-2-evidence
+
+      - name: Execute CORE multi-UID Linux kernel & filesystem suite
+        run: |
+          sudo "$(command -v node)" "${GITHUB_WORKSPACE}/scripts/stage4-2-ci-multiuid.mjs" \
+            --runtime-root /opt/tpb/stage4-2 \
+            --state-dir /var/lib/tpb/state \
+            --socket-dir /run/tpb/sock \
+            --keys-root /var/lib/tpb \
+            --report-dir /tmp/stage4-2-evidence
+
+      - name: Upload Stage 4.2 Core Linux CI evidence (non-secret)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: stage4-2-core-linux-ci-evidence
+          path: /tmp/stage4-2-evidence
+          retention-days: 14
