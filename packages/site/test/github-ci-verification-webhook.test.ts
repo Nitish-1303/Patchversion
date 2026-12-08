@@ -110,6 +110,7 @@ describe('GitHub CI Verification & PR Lifecycle Webhooks', () => {
     const payload = {
       action: 'completed',
       installation: { id: 99001 },
+      repository: { id: 99001, full_name: 'org/ci-repo' },
       check_run: {
         id: 998877,
         name: 'test-suite',
@@ -203,6 +204,7 @@ describe('GitHub CI Verification & PR Lifecycle Webhooks', () => {
     const payload = {
       action: 'closed',
       installation: { id: 99002 },
+      repository: { id: 99002, full_name: 'org/pr-repo' },
       pull_request: {
         number: 101,
         merged: true,

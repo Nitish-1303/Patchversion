@@ -102,6 +102,42 @@ describe('EvidenceBundleManager - Reproducible & Tamper-Evident Evidence Verific
     expect(res.errors.some(e => e.includes('tamperEvidentHash mismatch'))).toBe(true);
   });
 
+  test('nested manifest fields are protected by canonical hashing', () => {
+    fs.writeFileSync(path.join(tmpDir, 'proof.json'), '{"id":"proof_nested"}', 'utf8');
+
+    const manifest = EvidenceBundleManager.writeManifest(
+      tmpDir,
+      {
+        runId: 'run_nested',
+        sourceRevision: 'abc1234',
+        targetRepo: { id: 'repo_1', fullName: 'acme/service', commitSha: 'nested_commit' },
+        dependency: { packageName: 'lodash', fromVersion: '3.10.1', toVersion: '4.17.21' },
+        execution: {
+          providerName: 'local-process',
+          isolationType: 'local-process',
+          command: 'npm test',
+          exitCodes: { baseline: 0, red: 1, green: 0 },
+          startedAt: '2026-12-03T10:00:00.000Z',
+          completedAt: '2026-12-03T10:01:00.000Z',
+          durationMs: 60000,
+        },
+        patch: {
+          generatedFiles: ['src/index.js'],
+          sha256: 'nested_hash',
+          patchType: 'deterministic-ast',
+        },
+      },
+      ['proof.json'],
+    );
+
+    manifest.targetRepo.commitSha = 'forged_commit';
+    fs.writeFileSync(path.join(tmpDir, 'manifest.json'), JSON.stringify(manifest, null, 2), 'utf8');
+
+    const res = EvidenceBundleManager.validateBundle(tmpDir);
+    expect(res.valid).toBe(false);
+    expect(res.errors.some(e => e.includes('tamperEvidentHash mismatch'))).toBe(true);
+  });
+
   test('tampering with artifact content is detected and rejected', () => {
     fs.writeFileSync(path.join(tmpDir, 'proof.json'), '{"id":"proof_original"}', 'utf8');
 

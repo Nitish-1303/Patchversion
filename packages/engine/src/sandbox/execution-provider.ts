@@ -446,13 +446,16 @@ export function createArtifactsSignature(
   signingSecret: string,
 ): string {
   assertStrongSigningSecret(signingSecret);
-  const hashKeys = Object.keys(artifacts.artifactHashes).sort().join(',');
+  const canonicalHashes = Object.keys(artifacts.artifactHashes).sort().map(
+    (key) => `${key}:${artifacts.artifactHashes[key]}`,
+  ).join(',');
   const payload = [
     artifacts.jobId,
     artifacts.tenantId,
     artifacts.producedAt,
-    hashKeys,
+    crypto.createHash('sha256').update(canonicalHashes).digest('hex'),
     crypto.createHash('sha256').update(artifacts.stdout).digest('hex'),
+    crypto.createHash('sha256').update(artifacts.stderr).digest('hex'),
   ].join(':');
   return crypto.createHmac('sha256', signingSecret).update(payload).digest('hex');
 }
