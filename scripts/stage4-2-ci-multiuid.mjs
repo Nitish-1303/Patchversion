@@ -26,6 +26,46 @@ import { pathToFileURL } from 'url';
 const require = createRequire(import.meta.url);
 const MAX_LINUX_PID = 4_194_304;
 const TEST_DIGEST = `sha256:${'ab'.repeat(32)}`;
+const BROKER_SUBID_OWNERS = new Set(['tpb-broker', '2101']);
+const FORBIDDEN_SUBID_OWNERS = new Set(['tpb-worker-1', 'tpb-worker-2', 'tpb-rogue-member', 'tpb-outsider', '2201', '2202', '2299', '2298']);
+
+export function assertSubordinateIdAllocations(text, kind = 'subid') {
+  const targetNames = ['tpb-broker', 'tpb-worker-1', 'tpb-worker-2', 'tpb-rogue-member', 'tpb-outsider'];
+  const brokerAllocations = [];
+  for (const rawLine of String(text ?? '').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.split(':');
+    const owner = (parts[0] ?? '').trim();
+    const isBroker = BROKER_SUBID_OWNERS.has(owner);
+    const isForbidden = FORBIDDEN_SUBID_OWNERS.has(owner);
+    if (!isBroker && !isForbidden) {
+      if (targetNames.some((name) => line.includes(name))) {
+        throw new Error(`Malformed ${kind} entry: ${line}`);
+      }
+      continue;
+    }
+    if (parts.length !== 3) {
+      throw new Error(`Malformed ${kind} entry for ${owner}: ${line}`);
+    }
+    if (isForbidden) {
+      throw new Error(`Unexpected ${kind} allocation for non-broker identity ${owner}: ${line}`);
+    }
+    if (!/^[0-9]+$/.test(parts[1]) || !/^[0-9]+$/.test(parts[2])) {
+      throw new Error(`Malformed numeric ${kind} range for ${owner}: ${line}`);
+    }
+    const start = Number(parts[1]);
+    const count = Number(parts[2]);
+    if (owner !== 'tpb-broker' || start !== 300_000 || count !== 65_536) {
+      throw new Error(`Unexpected ${kind} allocation for ${owner}: expected tpb-broker:300000:65536, got ${line}`);
+    }
+    brokerAllocations.push({ owner, start, count });
+  }
+  if (brokerAllocations.length !== 1) {
+    throw new Error(`Expected exactly 1 ${kind} allocation for tpb-broker (300000:65536), found ${brokerAllocations.length}`);
+  }
+  return brokerAllocations[0];
+}
 
 export function parseLockedPid(text) {
   for (const rawLine of String(text ?? '').split(/\r?\n/)) {
@@ -333,12 +373,19 @@ async function runCoreSuite(cliArgs) {
   assert.ok(!idOutsider.includes('2100(tpb-workers)'));
   const subuid = fs.readFileSync('/etc/subuid', 'utf8');
   const subgid = fs.readFileSync('/etc/subgid', 'utf8');
-  assert.ok(subuid.includes('tpb-broker:') && !subuid.includes('tpb-worker-1:'));
-  assert.ok(subgid.includes('tpb-broker:') && !subgid.includes('tpb-worker-1:'));
+  const brokerSubuid = assertSubordinateIdAllocations(subuid, 'subuid');
+  const brokerSubgid = assertSubordinateIdAllocations(subgid, 'subgid');
   assert.deepStrictEqual(policy.controlPlaneSecretNames(process.env), []);
   assert.strictEqual(providerAdapter.isQualifiedIsolationActive(), false);
   assert.strictEqual(isolationContract.RECORDED_IMAGE_DIGEST, null);
-  record('PRE-04', true, { identitiesVerified: 5, groupGid: 2100, qualifiedIsolation: false, recordedImageDigest: null });
+  record('PRE-04', true, {
+    identitiesVerified: 5,
+    groupGid: 2100,
+    brokerSubuid,
+    brokerSubgid,
+    qualifiedIsolation: false,
+    recordedImageDigest: null,
+  });
 
   // LOWD-01A
   fsExt.useNativeModule('prebuilt');
@@ -998,6 +1045,29 @@ export async function runSelfTest() {
   await closeServer(deadSrv);
   const connErr = await sendJsonRpcOverSocket(net, { host: '127.0.0.1', port: deadPort }, { method: 'probe' }, 5_000);
   assert.strictEqual(connErr.__connectError, 'ECONNREFUSED');
+
+  // 4. PRE-04 subordinate UID/GID parser validation.
+  assert.deepStrictEqual(
+    assertSubordinateIdAllocations('runner:100000:65536\ntpb-broker:300000:65536\n', 'subuid'),
+    { owner: 'tpb-broker', start: 300_000, count: 65_536 },
+  );
+  for (const [badText, pattern] of [
+    ['runner:100000:65536\n', /Expected exactly 1 subuid/],
+    ['tpb-broker:300000:65536\ntpb-broker:300000:65536\n', /Expected exactly 1 subuid/],
+    ['tpb-broker:100000:65536\ntpb-broker:300000:65536\n', /Unexpected subuid allocation/],
+    ['tpb-broker:300000:65536\ntpb-worker-1:100000:65536\n', /non-broker identity tpb-worker-1/],
+    ['tpb-broker:300000:65536\ntpb-worker-2:165536:65536\n', /non-broker identity tpb-worker-2/],
+    ['tpb-broker:300000:65536\ntpb-rogue-member:231072:65536\n', /non-broker identity tpb-rogue-member/],
+    ['tpb-broker:300000:65536\ntpb-outsider:296608:65536\n', /non-broker identity tpb-outsider/],
+    ['tpb-broker:300000:65536\n2201:100000:65536\n', /non-broker identity 2201/],
+    ['2101:300000:65536\n', /Unexpected subuid allocation for 2101/],
+    ['tpb-broker:300000\n', /Malformed subuid entry/],
+    ['tpb-broker:300000:65536:extra\n', /Malformed subuid entry/],
+    ['tpb-broker:abc:65536\n', /Malformed numeric subuid/],
+    ['tpb-broker 300000 65536\n', /Malformed subuid entry/],
+  ]) {
+    assert.throws(() => assertSubordinateIdAllocations(badText, 'subuid'), pattern);
+  }
 
   process.stdout.write('SELF_TEST_ALL_PASSED\n');
 }

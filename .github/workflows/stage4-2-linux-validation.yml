@@ -77,11 +77,11 @@ jobs:
           sudo groupadd -g 2299 tpb-rogue-member
           sudo groupadd -g 2298 tpb-outsider
 
-          sudo useradd -M -u 2101 -g 2101 -s /usr/sbin/nologin tpb-broker
-          sudo useradd -M -u 2201 -g 2201 -G 2100 -s /usr/sbin/nologin tpb-worker-1
-          sudo useradd -M -u 2202 -g 2202 -G 2100 -s /usr/sbin/nologin tpb-worker-2
-          sudo useradd -M -u 2299 -g 2299 -G 2100 -s /usr/sbin/nologin tpb-rogue-member
-          sudo useradd -M -u 2298 -g 2298 -s /usr/sbin/nologin tpb-outsider
+          sudo useradd -r -M -u 2101 -g 2101 -s /usr/sbin/nologin tpb-broker
+          sudo useradd -r -M -u 2201 -g 2201 -G 2100 -s /usr/sbin/nologin tpb-worker-1
+          sudo useradd -r -M -u 2202 -g 2202 -G 2100 -s /usr/sbin/nologin tpb-worker-2
+          sudo useradd -r -M -u 2299 -g 2299 -G 2100 -s /usr/sbin/nologin tpb-rogue-member
+          sudo useradd -r -M -u 2298 -g 2298 -s /usr/sbin/nologin tpb-outsider
 
           sudo usermod --add-subuids 300000-365535 --add-subgids 300000-365535 tpb-broker
 
