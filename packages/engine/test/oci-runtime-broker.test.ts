@@ -1259,11 +1259,19 @@ describe('OCI Runtime Broker Stage 2 — Server, fencing, quarantine, and sweepe
       symCreated = false;
     }
     if (symCreated) {
+      let symErr: unknown;
       try {
-        expect(() => loadWorkerEd25519KeyPair(symPath)).toThrow(/symlink/i);
+        loadWorkerEd25519KeyPair(symPath);
+      } catch (err) {
+        symErr = err;
       } finally {
         fs.rmSync(symPath, { force: true });
       }
+      expect(symErr).toBeDefined();
+      expect(symErr).toBeInstanceOf(WorkerKeyLoadError);
+      expect((symErr as WorkerKeyLoadError).code).toBe('WORKER_KEY_SYMLINK_FORBIDDEN');
+      expect((symErr as Error).message).not.toContain('BEGIN PRIVATE KEY');
+      expect((symErr as Error).message).not.toContain(kp.privateKeyPem.trim());
     }
   });
 
