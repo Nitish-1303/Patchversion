@@ -137,7 +137,7 @@ describe('Distributed Delivery Safety & Shared Session Revocation', () => {
       db1.claimDelivery(tenantId, patch.id, 'worker-pod-1', 60);
 
       // Delivery fails and releases claim
-      db1.releaseDeliveryClaim(tenantId, patch.id, 'released');
+      db1.releaseDeliveryClaim(tenantId, patch.id, 'released', 'worker-pod-1');
 
       // Worker 2 can now claim for retry
       const retryClaim = db2.claimDelivery(tenantId, patch.id, 'worker-pod-2', 60);
@@ -167,7 +167,7 @@ describe('Distributed Delivery Safety & Shared Session Revocation', () => {
         commitSha: 'sha_dist_101',
       });
 
-      db1.releaseDeliveryClaim(tenantId, patch.id, 'completed');
+      db1.releaseDeliveryClaim(tenantId, patch.id, 'completed', 'worker-pod-1');
 
       // Subsequent claim attempt on db2 must return false because PR is already delivered
       const subsequentClaim = db2.claimDelivery(tenantId, patch.id, 'worker-pod-2', 60);

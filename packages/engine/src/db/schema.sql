@@ -175,6 +175,9 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 );
 
 CREATE INDEX IF NOT EXISTS idx_pull_requests_tenant ON pull_requests(tenant_id);
+-- One local draft PR record per finding (multi-worker exclusivity; see migration 006)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_pull_requests_finding_id
+  ON pull_requests (finding_id);
 
 CREATE TABLE IF NOT EXISTS onboarding_states (
   id VARCHAR(128) PRIMARY KEY,
@@ -195,6 +198,7 @@ CREATE TABLE IF NOT EXISTS delivery_claims (
   id VARCHAR(128) PRIMARY KEY,
   tenant_id VARCHAR(128) NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   patch_id VARCHAR(128) NOT NULL REFERENCES patches(id) ON DELETE CASCADE UNIQUE,
+  finding_id VARCHAR(128) NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
   worker_id TEXT NOT NULL,
   claimed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   expires_at TIMESTAMPTZ NOT NULL,
@@ -202,6 +206,11 @@ CREATE TABLE IF NOT EXISTS delivery_claims (
 );
 
 CREATE INDEX IF NOT EXISTS idx_delivery_claims_patch ON delivery_claims(patch_id);
+CREATE INDEX IF NOT EXISTS idx_delivery_claims_finding ON delivery_claims(finding_id);
+-- At most one active claim per finding across workers (see migration 006)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_claims_active_finding
+  ON delivery_claims (finding_id)
+  WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
   id VARCHAR(128) PRIMARY KEY,
@@ -249,3 +258,100 @@ CREATE TABLE IF NOT EXISTS lifecycle_capability_replays (
 
 CREATE INDEX IF NOT EXISTS idx_lifecycle_capability_replays_expires_at_ms
   ON lifecycle_capability_replays (expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS pr_quota_reservations (
+  id VARCHAR(128) PRIMARY KEY,
+  tenant_id VARCHAR(128) NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  patch_id VARCHAR(128) NOT NULL REFERENCES patches(id) ON DELETE CASCADE,
+  period_start TIMESTAMPTZ NOT NULL,
+  status VARCHAR(32) NOT NULL DEFAULT 'reserved',
+  worker_id TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  committed_at TIMESTAMPTZ,
+  CONSTRAINT uq_pr_quota_reservations_patch_period UNIQUE (patch_id, period_start),
+  CONSTRAINT pr_quota_reservations_status_check
+    CHECK (status IN ('reserved', 'committed', 'released'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_pr_quota_reservations_tenant_period_status
+  ON pr_quota_reservations (tenant_id, period_start, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS delivery_operations (
+  id VARCHAR(128) PRIMARY KEY,
+  tenant_id VARCHAR(128) NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+  finding_id VARCHAR(128) NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+  patch_id VARCHAR(128) NOT NULL REFERENCES patches(id) ON DELETE CASCADE,
+  repository_id VARCHAR(128) NOT NULL REFERENCES repositories(id) ON DELETE RESTRICT,
+  branch_name TEXT NOT NULL,
+  status VARCHAR(64) NOT NULL,
+  github_pr_number INT,
+  github_pr_url TEXT,
+  commit_sha TEXT,
+  last_error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  worker_id TEXT,
+  lease_expires_at TIMESTAMPTZ,
+  attempt_count INT NOT NULL DEFAULT 0,
+  next_retry_at TIMESTAMPTZ,
+  max_attempts INT NOT NULL DEFAULT 8,
+  reconcile_attempt_count INT NOT NULL DEFAULT 0,
+  max_reconcile_attempts INT NOT NULL DEFAULT 8,
+  idempotency_key TEXT NOT NULL,
+  github_installation_id BIGINT,
+  expected_commit_sha TEXT,
+  reservation_id VARCHAR(128) REFERENCES pr_quota_reservations(id) ON DELETE SET NULL,
+  period_start TIMESTAMPTZ,
+  last_error_code TEXT,
+  reconcile_status VARCHAR(32) NOT NULL DEFAULT 'none',
+  github_request_phase VARCHAR(32) NOT NULL DEFAULT 'none',
+  CONSTRAINT uq_delivery_operations_tenant_patch UNIQUE (tenant_id, patch_id),
+  CONSTRAINT uq_delivery_operations_idempotency_key UNIQUE (idempotency_key),
+  CONSTRAINT delivery_operations_status_check
+    CHECK (status IN (
+      'claimed',
+      'remote_branch_ensured',
+      'remote_pr_opened',
+      'local_persisted',
+      'failed_needs_reconcile',
+      'failed_terminal',
+      'unresolved_manual_review'
+    )),
+  CONSTRAINT delivery_operations_reconcile_status_check
+    CHECK (reconcile_status IN (
+      'none',
+      'matched',
+      'mismatched',
+      'not_found',
+      'auth_lost',
+      'inconclusive'
+    )),
+  CONSTRAINT delivery_operations_github_request_phase_check
+    CHECK (github_request_phase IN (
+      'none',
+      'creating_branch',
+      'committing',
+      'creating_pr'
+    ))
+);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_operations_tenant_finding
+  ON delivery_operations (tenant_id, finding_id);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_operations_status
+  ON delivery_operations (status);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_operations_active_finding
+  ON delivery_operations (finding_id)
+  WHERE status NOT IN (
+    'local_persisted',
+    'failed_terminal',
+    'unresolved_manual_review'
+  );
+
+CREATE INDEX IF NOT EXISTS idx_delivery_operations_recoverer
+  ON delivery_operations (status, lease_expires_at, next_retry_at);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_operations_tenant_repo_branch
+  ON delivery_operations (tenant_id, repository_id, branch_name);

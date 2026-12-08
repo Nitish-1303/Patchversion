@@ -35,6 +35,21 @@ describe('PostgreSQL Versioned Schema Migrations & Advisory Locking', () => {
     expect(githubHardening?.name).toBe('github_hardening');
     expect(githubHardening?.sql).toContain('CREATE TABLE IF NOT EXISTS oauth_states');
     expect(githubHardening?.sql).toContain('last_event_at');
+    const findingDelivery = files.find((f) => f.version === '006');
+    expect(findingDelivery).toBeDefined();
+    expect(findingDelivery?.name).toBe('finding_delivery_and_quota');
+    expect(findingDelivery?.sql).toContain('CREATE TABLE IF NOT EXISTS pr_quota_reservations');
+    expect(findingDelivery?.sql).toContain('CREATE TABLE IF NOT EXISTS delivery_operations');
+    expect(findingDelivery?.sql).toContain('uq_pull_requests_finding_id');
+    expect(findingDelivery?.sql).toContain('PREFLIGHT_DUPLICATE_FINDING_PRS');
+    expect(findingDelivery?.sql).toContain('PREFLIGHT_CONFLICTING_ACTIVE_CLAIMS');
+    expect(files.filter((f) => f.version === '006')).toHaveLength(1);
+    const durableOps = files.find((f) => f.version === '007');
+    expect(durableOps).toBeDefined();
+    expect(durableOps?.name).toBe('delivery_operations_durable');
+    expect(durableOps?.sql).toContain('ALTER TABLE delivery_operations');
+    expect(durableOps?.sql).toContain('unresolved_manual_review');
+    expect(files.filter((f) => f.version === '007')).toHaveLength(1);
   });
 
   test('runMigrations acquires advisory lock, applies pending migrations, and records migration history', async () => {

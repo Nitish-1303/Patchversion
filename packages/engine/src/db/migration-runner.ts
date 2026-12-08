@@ -64,6 +64,8 @@ export const CANONICAL_TABLES = [
   'rate_limits',
   'lifecycle_capability_replays',
   'oauth_states',
+  'pr_quota_reservations',
+  'delivery_operations',
   'schema_migrations',
 ];
 

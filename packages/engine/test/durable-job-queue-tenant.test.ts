@@ -14,6 +14,7 @@ const { assertDisposableLocalDatabase } = createRequire(__filename)(
 ) as { assertDisposableLocalDatabase: (value: string) => string };
 import { PatchversionDatabase } from '../src/db/database';
 import { PostgresStore } from '../src/db/postgres-store';
+import { JobLeaseError, JobTransitionError } from '../src/db/job-queue';
 import type { JobRecord } from '@patchversion/shared';
 
 type JobMapHolder = { data: { jobs: Record<string, JobRecord> } };
@@ -54,9 +55,9 @@ describe('durable job queue tenant ownership (file store)', () => {
     expect(db.claimNextJob('../evil', 'worker_1')).toBeNull();
     expect(db.getJob(tenant.id, job.id)?.status).toBe('queued');
 
-    expect(() => db.completeJob('', job.id, { ok: true })).toThrow(/not found/);
-    expect(() => db.completeJob('../evil', job.id, { ok: true })).toThrow(/not found/);
-    expect(() => db.failJob('', job.id, 'nope')).toThrow(/not found/);
+    expect(() => db.completeJob('', job.id, { ok: true }, 'worker_1')).toThrow(/not found/);
+    expect(() => db.completeJob('../evil', job.id, { ok: true }, 'worker_1')).toThrow(/not found/);
+    expect(() => db.failJob('', job.id, 'nope', true, undefined, 'worker_1')).toThrow(/not found/);
     expect(db.getJob(tenant.id, job.id)?.status).toBe('queued');
   });
 
@@ -70,19 +71,19 @@ describe('durable job queue tenant ownership (file store)', () => {
     expect(db.getJob(b.tenant.id, jobB.id)?.status).toBe('queued');
     expect(db.claimNextJob(a.tenant.id, 'worker_a')).toBeNull();
 
-    expect(() => db.completeJob(b.tenant.id, jobA.id, { stolen: true })).toThrow(/not found/);
-    expect(() => db.failJob(b.tenant.id, jobA.id, 'stolen')).toThrow(/not found/);
+    expect(() => db.completeJob(b.tenant.id, jobA.id, { stolen: true }, 'worker_a')).toThrow(/not found/);
+    expect(() => db.failJob(b.tenant.id, jobA.id, 'stolen', true, undefined, 'worker_a')).toThrow(/not found/);
     expect(db.getJob(a.tenant.id, jobA.id)?.status).toBe('running');
     expect(db.getJob(a.tenant.id, jobA.id)?.result).toBeUndefined();
 
-    db.completeJob(a.tenant.id, jobA.id, { ok: true });
+    db.completeJob(a.tenant.id, jobA.id, { ok: true }, 'worker_a');
     expect(db.getJob(a.tenant.id, jobA.id)?.status).toBe('completed');
 
     const claimedB = db.claimNextJob(b.tenant.id, 'worker_b');
     expect(claimedB?.id).toBe(jobB.id);
   });
 
-  test('valid owner can claim, complete, retry, and fail; repeats are idempotent for complete', () => {
+  test('valid owner can claim, complete, retry, and fail; completed job is immutable', () => {
     const { tenant, repo } = seedFileRepo(db, 'Acme', 7001);
     const job = db.createJob(tenant.id, repo.id, 'scan_dependencies', { depth: 'direct' });
 
@@ -90,18 +91,27 @@ describe('durable job queue tenant ownership (file store)', () => {
     expect(claimed?.status).toBe('running');
     expect(claimed?.attempts).toBe(1);
 
-    db.failJob(tenant.id, job.id, 'GitHub API 503 rate limit', true, 0);
+    // Omitting workerId on a running job must not bypass fencing
+    expect(() => db.failJob(tenant.id, job.id, 'unfenced', true, 0)).toThrow(JobLeaseError);
+    expect(() => db.completeJob(tenant.id, job.id, { unfenced: true })).toThrow(JobLeaseError);
+
+    db.failJob(tenant.id, job.id, 'GitHub API 503 rate limit', true, 0, 'worker_1');
     expect(db.getJob(tenant.id, job.id)?.status).toBe('queued');
 
     db.claimNextJob(tenant.id, 'worker_1');
-    db.completeJob(tenant.id, job.id, { findingsCount: 0 });
-    db.completeJob(tenant.id, job.id, { findingsCount: 0, repeated: true });
+    db.completeJob(tenant.id, job.id, { findingsCount: 0 }, 'worker_1');
+    // Legacy no-workerId repeated completion on already-completed job is an immutable no-op
+    db.completeJob(tenant.id, job.id, { findingsCount: 99, repeated: true });
+    // Worker-owned repeated completion is rejected
+    expect(() =>
+      db.completeJob(tenant.id, job.id, { findingsCount: 99, repeated: true }, 'worker_1'),
+    ).toThrow(JobTransitionError);
     const done = db.getJob(tenant.id, job.id);
     expect(done?.status).toBe('completed');
-    expect((done?.result as { repeated?: boolean }).repeated).toBe(true);
+    expect(done?.result).toEqual({ findingsCount: 0 });
   });
 
-  test('expired lease for this tenant is recovered; other tenant leases are not touched', () => {
+  test('expired lease for this tenant is recovered and reclaimed in one call; other tenant leases are not touched', () => {
     const a = seedFileRepo(db, 'Alpha', 8101);
     const b = seedFileRepo(db, 'Bravo', 8102);
     const jobA = db.createJob(a.tenant.id, a.repo.id, 'scan_dependencies', { k: 'a' });
@@ -115,14 +125,13 @@ describe('durable job queue tenant ownership (file store)', () => {
     jobs[jobA.id].lockedAt = stale;
     jobs[jobB.id].lockedAt = stale;
 
-    expect(db.claimNextJob(a.tenant.id, 'worker_a')).toBeNull();
-    expect(db.getJob(a.tenant.id, jobA.id)?.status).toBe('queued');
-    expect(db.getJob(b.tenant.id, jobB.id)?.status).toBe('running');
-
-    const reclaimed = db.claimNextJob(a.tenant.id, 'worker_a');
+    const reclaimed = db.claimNextJob(a.tenant.id, 'worker_a2');
     expect(reclaimed?.id).toBe(jobA.id);
+    expect(reclaimed?.status).toBe('running');
     expect(reclaimed?.attempts).toBe(2);
+    expect(reclaimed?.lockedBy).toBe('worker_a2');
     expect(db.getJob(b.tenant.id, jobB.id)?.status).toBe('running');
+    expect(db.getJob(b.tenant.id, jobB.id)?.lockedBy).toBe('worker_b');
   });
 });
 
@@ -200,17 +209,28 @@ describePg('durable job queue tenant ownership (postgres)', () => {
 
     const claimedA = await store.claimNextJob(a.tenant.id, 'worker_a');
     expect(claimedA?.id).toBe(jobA);
-    await expect(store.completeJob(b.tenant.id, jobA, { stolen: true })).rejects.toThrow(/not found/);
-    await expect(store.failJob(b.tenant.id, jobA, 'stolen')).rejects.toThrow(/not found/);
+    await expect(store.completeJob(b.tenant.id, jobA, { stolen: true }, 'worker_a')).rejects.toThrow(/not found/);
+    await expect(store.failJob(b.tenant.id, jobA, 'stolen', true, undefined, 'worker_a')).rejects.toThrow(/not found/);
+    // Omitting workerId on a running job must not bypass fencing
+    await expect(store.completeJob(a.tenant.id, jobA, { unfenced: true })).rejects.toBeInstanceOf(JobLeaseError);
+    await expect(store.failJob(a.tenant.id, jobA, 'unfenced', true, 0)).rejects.toBeInstanceOf(JobLeaseError);
 
-    await store.completeJob(a.tenant.id, jobA, { ok: true });
-    await store.completeJob(a.tenant.id, jobA, { ok: true, repeated: true });
+    await store.completeJob(a.tenant.id, jobA, { ok: true }, 'worker_a');
+    // Legacy no-workerId repeated completion on already-completed job is an immutable no-op
+    await store.completeJob(a.tenant.id, jobA, { ok: false, repeated: true });
+    // Worker-owned repeated completion is rejected
+    await expect(
+      store.completeJob(a.tenant.id, jobA, { ok: false, repeated: true }, 'worker_a'),
+    ).rejects.toBeInstanceOf(JobTransitionError);
+    const doneA = await store.getJob(a.tenant.id, jobA);
+    expect(doneA?.status).toBe('completed');
+    expect(doneA?.result).toEqual({ ok: true });
 
     const claimedB = await store.claimNextJob(b.tenant.id, 'worker_b');
     expect(claimedB?.id).toBe(jobB);
   });
 
-  test('expired postgres lease is recovered only for the claiming tenant', async () => {
+  test('expired postgres lease is recovered and reclaimed in one call only for the claiming tenant', async () => {
     const a = await seedPg('PgLeaseA', 9201);
     const b = await seedPg('PgLeaseB', 9202);
     const jobA = await insertQueuedJob(a.tenant.id, a.repo.id, 'la');
@@ -221,12 +241,13 @@ describePg('durable job queue tenant ownership (postgres)', () => {
 
     await pool.query(`UPDATE jobs SET locked_at = NOW() - INTERVAL '11 minutes' WHERE id = $1 OR id = $2`, [jobA, jobB]);
 
-    expect(await store.claimNextJob(a.tenant.id, 'wa')).toBeNull();
-    const statusB = await pool.query('SELECT status FROM jobs WHERE id = $1', [jobB]);
-    expect(statusB.rows[0].status).toBe('running');
-
-    const reclaimed = await store.claimNextJob(a.tenant.id, 'wa');
+    const reclaimed = await store.claimNextJob(a.tenant.id, 'wa2');
     expect(reclaimed?.id).toBe(jobA);
+    expect(reclaimed?.status).toBe('running');
     expect(reclaimed?.attempts).toBe(2);
+    expect(reclaimed?.lockedBy).toBe('wa2');
+    const statusB = await pool.query('SELECT status, locked_by FROM jobs WHERE id = $1', [jobB]);
+    expect(statusB.rows[0].status).toBe('running');
+    expect(statusB.rows[0].locked_by).toBe('wb');
   });
 });

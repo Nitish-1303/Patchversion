@@ -13,6 +13,10 @@ import {
   RepositoryTreeTruncatedError,
   UnhandledMockRequestError,
 } from './transport';
+import {
+  selectAdoptablePr,
+  PrIdentityMismatchError,
+} from '../pr-bot/identity-marker';
 
 export {
   type GitHubTransport,
@@ -55,6 +59,77 @@ export interface CreatedPullRequest {
   isDraft?: boolean;
   isSimulation?: boolean;
   deliveryBlockedReason?: string;
+  /** Set when returned from identity-verified 422 recovery (never from first-match heuristic). */
+  adoptedAfterCreateConflict?: boolean;
+}
+
+/** Hard page cap for List Pulls pagination (per_page=100 → up to 1000 PRs). */
+export const PULL_REQUEST_LOOKUP_MAX_PAGES = 10;
+export const PULL_REQUEST_LOOKUP_PER_PAGE = 100;
+
+export type PullRequestLookupFailureReason =
+  | 'http_error'
+  | 'timeout'
+  | 'network'
+  | 'rate_limit'
+  | 'auth'
+  | 'malformed'
+  | 'pagination_error'
+  | 'pagination_limit';
+
+/**
+ * Typed branch PR lookup. API errors are never represented as an empty complete list.
+ * Empty complete = successful exhaustive lookup with zero candidates.
+ */
+export type PullRequestLookupResult =
+  | {
+      status: 'complete';
+      candidates: CreatedPullRequest[];
+      pagesFetched: number;
+    }
+  | {
+      status: 'incomplete';
+      reason: Extract<
+        PullRequestLookupFailureReason,
+        'pagination_limit' | 'malformed' | 'pagination_error'
+      >;
+      candidates: CreatedPullRequest[];
+      pagesFetched: number;
+      detail: string;
+    }
+  | {
+      status: 'failed';
+      reason: PullRequestLookupFailureReason;
+      statusCode?: number;
+      detail: string;
+      candidates: [];
+      pagesFetched: number;
+    };
+
+/** Trusted identity context required for 422 create-conflict adoption. */
+export interface CreatePullRequestIdentityContext {
+  expectedTenantId: string;
+  expectedPatchId: string;
+  expectedBranch: string;
+  expectedBaseBranch: string;
+  expectedCommitSha: string;
+  expectedRepositoryFullName: string;
+  expectedGithubInstallationId?: number | null;
+  observedGithubInstallationId?: number | null;
+  requireProductionMetadata?: boolean;
+}
+
+export class GitHubPullRequestLookupError extends Error {
+  readonly code = 'GITHUB_PR_LOOKUP_FAILED';
+  readonly reason: PullRequestLookupFailureReason;
+  readonly statusCode?: number;
+
+  constructor(reason: PullRequestLookupFailureReason, detail: string, statusCode?: number) {
+    super(detail);
+    this.name = 'GitHubPullRequestLookupError';
+    this.reason = reason;
+    this.statusCode = statusCode;
+  }
 }
 
 /**
@@ -68,6 +143,10 @@ export class GitHubClient {
   private transport: GitHubTransport;
   private tokenCache: Map<number, { token: string; expiresAt: number }> = new Map();
   private mockPullRequests: Map<string, CreatedPullRequest> = new Map();
+  private mockPullRequestLists: Map<string, CreatedPullRequest[]> = new Map();
+  private mockPullRequestLookupResults: Map<string, PullRequestLookupResult> = new Map();
+  /** When set, createPullRequest bypasses the in-memory mock short-circuit and hits transport (for 422 tests). */
+  private mockCreatePullRequestForceHttp: Set<string> = new Set();
   private isTransportExplicitlyInjected = false;
 
   constructor(config?: GitHubAppConfig | null, transport?: GitHubTransport) {
@@ -620,9 +699,271 @@ export class GitHubClient {
   }
 
   /**
-   * Finds an existing Pull Request by head branch name.
-   * Path 9: GET https://api.github.com/repos/:owner/:repo/pulls?head=:owner::branch&state=all
-   * Path 10: GET https://api.github.com/repos/:owner/:repo/pulls?head=:branch&state=all (fallback)
+   * Finds existing Pull Requests by head branch name with typed completeness.
+   * S5.3 remediation: never maps API errors to an empty complete list.
+   * Empty GET must never prove that an ambiguous create did not happen (S5.4).
+   * Paginated: follows Link rel=next up to PULL_REQUEST_LOOKUP_MAX_PAGES.
+   */
+  async findPullRequestsByBranch(
+    owner: string,
+    repo: string,
+    headBranch: string,
+    token: string,
+  ): Promise<PullRequestLookupResult> {
+    const prKey = `${owner}/${repo}#${headBranch}`;
+    const forced = this.mockPullRequestLookupResults.get(prKey);
+    if (forced) {
+      return { ...forced, candidates: [...forced.candidates] } as PullRequestLookupResult;
+    }
+    const mockMulti = this.mockPullRequestLists.get(prKey);
+    if (mockMulti) {
+      return { status: 'complete', candidates: [...mockMulti], pagesFetched: 1 };
+    }
+    if (this.mockPullRequests.has(prKey)) {
+      return {
+        status: 'complete',
+        candidates: [this.mockPullRequests.get(prKey)!],
+        pagesFetched: 1,
+      };
+    }
+
+    const mapPull = (match: {
+      number: number;
+      url: string;
+      html_url: string;
+      head: { sha: string; ref: string };
+      base?: { ref: string };
+      title: string;
+      body: string;
+      state: 'open' | 'closed';
+      draft?: boolean;
+    }): CreatedPullRequest => ({
+      number: match.number,
+      url: match.url,
+      htmlUrl: match.html_url,
+      branch: match.head.ref,
+      baseBranch: match.base?.ref,
+      commitSha: match.head.sha,
+      title: match.title,
+      body: match.body ?? '',
+      state: match.state,
+      isDraft: match.draft ?? false,
+    });
+
+    const primaryHead = `${owner}:${headBranch}`;
+    const primary = await this.listPullRequestsPaginated(
+      owner,
+      repo,
+      primaryHead,
+      token,
+      mapPull,
+    );
+    if (primary.status === 'failed' || primary.status === 'incomplete') {
+      return primary;
+    }
+    if (primary.candidates.length > 0) {
+      return primary;
+    }
+
+    // Fallback head format only after a successful empty primary lookup.
+    const fallback = await this.listPullRequestsPaginated(
+      owner,
+      repo,
+      headBranch,
+      token,
+      mapPull,
+    );
+    return fallback;
+  }
+
+  private async listPullRequestsPaginated(
+    owner: string,
+    repo: string,
+    headParam: string,
+    token: string,
+    mapPull: (raw: {
+      number: number;
+      url: string;
+      html_url: string;
+      head: { sha: string; ref: string };
+      base?: { ref: string };
+      title: string;
+      body: string;
+      state: 'open' | 'closed';
+      draft?: boolean;
+    }) => CreatedPullRequest,
+  ): Promise<PullRequestLookupResult> {
+    const collected: CreatedPullRequest[] = [];
+    const seenNumbers = new Set<number>();
+    const seenPageUrls = new Set<string>();
+    let pagesFetched = 0;
+    let nextUrl: string | null =
+      `https://api.github.com/repos/${owner}/${repo}/pulls?head=${encodeURIComponent(
+        headParam,
+      )}&state=all&per_page=${PULL_REQUEST_LOOKUP_PER_PAGE}&page=1`;
+
+    try {
+      while (nextUrl) {
+        if (seenPageUrls.has(nextUrl)) {
+          return {
+            status: 'incomplete',
+            reason: 'pagination_error',
+            candidates: collected,
+            pagesFetched,
+            detail: 'Repeated pagination URL detected; refusing truncated candidate set',
+          };
+        }
+        seenPageUrls.add(nextUrl);
+
+        if (pagesFetched >= PULL_REQUEST_LOOKUP_MAX_PAGES) {
+          return {
+            status: 'incomplete',
+            reason: 'pagination_limit',
+            candidates: collected,
+            pagesFetched,
+            detail: `Pull request lookup exceeded safety limit of ${PULL_REQUEST_LOOKUP_MAX_PAGES} pages`,
+          };
+        }
+
+        let res: Response;
+        try {
+          res = await this.transport.fetch(nextUrl, {
+            headers: {
+              Authorization: `token ${token}`,
+              Accept: 'application/vnd.github.v3+json',
+              'User-Agent': 'TryPatchBay-Engine',
+            },
+          });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const reason: PullRequestLookupFailureReason = /timeout|timed out|AbortError/i.test(msg)
+            ? 'timeout'
+            : 'network';
+          return {
+            status: 'failed',
+            reason,
+            detail: `GitHub PR lookup ${reason}: ${msg}`,
+            candidates: [],
+            pagesFetched,
+          };
+        }
+
+        pagesFetched += 1;
+
+        if (!res.ok) {
+          const bodyText = await res.text().catch(() => '');
+          let reason: PullRequestLookupFailureReason = 'http_error';
+          if (res.status === 401 || res.status === 403) reason = 'auth';
+          else if (res.status === 429) reason = 'rate_limit';
+          else if (res.status >= 500) reason = 'http_error';
+          return {
+            status: 'failed',
+            reason,
+            statusCode: res.status,
+            detail: `GitHub PR lookup failed with ${res.status}: ${bodyText.slice(0, 500)}`,
+            candidates: [],
+            pagesFetched,
+          };
+        }
+
+        let pulls: unknown;
+        try {
+          pulls = await res.json();
+        } catch {
+          return {
+            status: 'incomplete',
+            reason: 'malformed',
+            candidates: collected,
+            pagesFetched,
+            detail: 'GitHub PR lookup returned non-JSON body',
+          };
+        }
+
+        if (!Array.isArray(pulls)) {
+          return {
+            status: 'incomplete',
+            reason: 'malformed',
+            candidates: collected,
+            pagesFetched,
+            detail: 'GitHub PR lookup returned a non-array payload',
+          };
+        }
+
+        for (const raw of pulls) {
+          const match = raw as {
+            number?: number;
+            url?: string;
+            html_url?: string;
+            head?: { sha?: string; ref?: string };
+            base?: { ref?: string };
+            title?: string;
+            body?: string;
+            state?: 'open' | 'closed';
+            draft?: boolean;
+          };
+          if (
+            typeof match.number !== 'number' ||
+            !match.url ||
+            !match.html_url ||
+            !match.head?.sha ||
+            !match.head?.ref ||
+            !match.title ||
+            (match.state !== 'open' && match.state !== 'closed')
+          ) {
+            return {
+              status: 'incomplete',
+              reason: 'malformed',
+              candidates: collected,
+              pagesFetched,
+              detail: 'GitHub PR lookup page contained a malformed pull object',
+            };
+          }
+          if (seenNumbers.has(match.number)) {
+            continue;
+          }
+          seenNumbers.add(match.number);
+          collected.push(
+            mapPull({
+              number: match.number,
+              url: match.url,
+              html_url: match.html_url,
+              head: { sha: match.head.sha, ref: match.head.ref },
+              base: match.base?.ref ? { ref: match.base.ref } : undefined,
+              title: match.title,
+              body: match.body ?? '',
+              state: match.state,
+              draft: match.draft,
+            }),
+          );
+        }
+
+        const linkHeader =
+          typeof (res as { headers?: { get?: (n: string) => string | null } }).headers?.get ===
+          'function'
+            ? (res as { headers: { get: (n: string) => string | null } }).headers.get('link') ||
+              (res as { headers: { get: (n: string) => string | null } }).headers.get('Link')
+            : null;
+        // Link rel=next is authoritative; do not stop early solely because a page is empty.
+        nextUrl = parseGitHubNextLink(linkHeader);
+      }
+
+      return { status: 'complete', candidates: collected, pagesFetched: Math.max(pagesFetched, 1) };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        status: 'failed',
+        reason: 'network',
+        detail: `GitHub PR lookup failed: ${msg}`,
+        candidates: [],
+        pagesFetched,
+      };
+    }
+  }
+
+  /**
+   * @deprecated Prefer typed findPullRequestsByBranch + selectAdoptablePr.
+   * Returns null on empty complete lookup; throws on failed/incomplete lookup.
+   * Never silently returns a first-match after API failure.
    */
   async findPullRequestByBranch(
     owner: string,
@@ -630,91 +971,15 @@ export class GitHubClient {
     headBranch: string,
     token: string,
   ): Promise<CreatedPullRequest | null> {
-    const prKey = `${owner}/${repo}#${headBranch}`;
-    if (this.mockPullRequests.has(prKey)) {
-      return this.mockPullRequests.get(prKey)!;
-    }
-
-    try {
-      const res = await this.transport.fetch(
-        `https://api.github.com/repos/${owner}/${repo}/pulls?head=${encodeURIComponent(
-          `${owner}:${headBranch}`,
-        )}&state=all`,
-        {
-          headers: {
-            Authorization: `token ${token}`,
-            Accept: 'application/vnd.github.v3+json',
-            'User-Agent': 'TryPatchBay-Engine',
-          },
-        },
+    const lookup = await this.findPullRequestsByBranch(owner, repo, headBranch, token);
+    if (lookup.status === 'failed' || lookup.status === 'incomplete') {
+      throw new GitHubPullRequestLookupError(
+        lookup.reason,
+        lookup.detail,
+        lookup.status === 'failed' ? lookup.statusCode : undefined,
       );
-
-      if (!res.ok) {
-        return null;
-      }
-
-      const pulls = (await res.json()) as Array<{
-        number: number;
-        url: string;
-        html_url: string;
-        head: { sha: string; ref: string };
-        base?: { ref: string };
-        title: string;
-        body: string;
-        state: 'open' | 'closed';
-        draft?: boolean;
-      }>;
-
-      if (!Array.isArray(pulls) || pulls.length === 0) {
-        const fallbackRes = await this.transport.fetch(
-          `https://api.github.com/repos/${owner}/${repo}/pulls?head=${encodeURIComponent(
-            headBranch,
-          )}&state=all`,
-          {
-            headers: {
-              Authorization: `token ${token}`,
-              Accept: 'application/vnd.github.v3+json',
-              'User-Agent': 'TryPatchBay-Engine',
-            },
-          },
-        );
-        if (fallbackRes.ok) {
-          const fallbackPulls = (await fallbackRes.json()) as typeof pulls;
-          if (Array.isArray(fallbackPulls) && fallbackPulls.length > 0) {
-            const match = fallbackPulls[0];
-            return {
-              number: match.number,
-              url: match.url,
-              htmlUrl: match.html_url,
-              branch: match.head.ref,
-              baseBranch: match.base?.ref,
-              commitSha: match.head.sha,
-              title: match.title,
-              body: match.body,
-              state: match.state,
-              isDraft: match.draft ?? false,
-            };
-          }
-        }
-        return null;
-      }
-
-      const match = pulls[0];
-      return {
-        number: match.number,
-        url: match.url,
-        htmlUrl: match.html_url,
-        branch: match.head.ref,
-        baseBranch: match.base?.ref,
-        commitSha: match.head.sha,
-        title: match.title,
-        body: match.body,
-        state: match.state,
-        isDraft: match.draft ?? false,
-      };
-    } catch {
-      return null;
     }
+    return lookup.candidates[0] ?? null;
   }
 
   /**
@@ -731,9 +996,44 @@ export class GitHubClient {
   }
 
   /**
+   * Explicit test fixture helper: Registers multiple mock PRs for the same head branch.
+   */
+  registerMockPullRequests(
+    owner: string,
+    repo: string,
+    headBranch: string,
+    prs: CreatedPullRequest[],
+  ): void {
+    const prKey = `${owner}/${repo}#${headBranch}`;
+    this.mockPullRequestLists.set(prKey, [...prs]);
+    if (prs.length > 0) {
+      this.mockPullRequests.set(prKey, prs[0]);
+    }
+  }
+
+  /** Test fixture: force a typed lookup result (failed/incomplete/complete). */
+  registerMockPullRequestLookupResult(
+    owner: string,
+    repo: string,
+    headBranch: string,
+    result: PullRequestLookupResult,
+  ): void {
+    const prKey = `${owner}/${repo}#${headBranch}`;
+    this.mockPullRequestLookupResults.set(prKey, result);
+  }
+
+  /**
    * Creates a genuine Pull Request on GitHub.
    * Path 11: POST https://api.github.com/repos/:owner/:repo/pulls
+   *
+   * On 422 "already exists": never returns the first branch match.
+   * Requires identityContext and adopts only via selectAdoptablePr against a complete lookup.
    */
+  /** Test helper: force createPullRequest through HTTP transport (enables 422 recovery tests). */
+  forceHttpCreatePullRequest(owner: string, repo: string, headBranch: string): void {
+    this.mockCreatePullRequestForceHttp.add(`${owner}/${repo}#${headBranch}`);
+  }
+
   async createPullRequest(
     owner: string,
     repo: string,
@@ -742,9 +1042,10 @@ export class GitHubClient {
     headBranch: string,
     baseBranch: string,
     token: string,
+    identityContext?: CreatePullRequestIdentityContext,
   ): Promise<CreatedPullRequest> {
     const prKey = `${owner}/${repo}#${headBranch}`;
-    if (this.mockPullRequests.has(prKey)) {
+    if (this.mockPullRequests.has(prKey) && !this.mockCreatePullRequestForceHttp.has(prKey)) {
       return this.mockPullRequests.get(prKey)!;
     }
 
@@ -770,15 +1071,41 @@ export class GitHubClient {
 
     if (!response.ok) {
       const err = await response.text();
-      // On 422 Unprocessable Entity ("A pull request already exists for ..."), recover by finding and adopting the existing PR
       if (
         response.status === 422 &&
         (err.includes('already exists') || err.includes('A pull request already exists'))
       ) {
-        const existing = await this.findPullRequestByBranch(owner, repo, headBranch, token);
-        if (existing) {
-          return existing;
+        if (!identityContext || !identityContext.expectedCommitSha) {
+          throw new PrIdentityMismatchError(
+            'missing_expected_sha',
+            'Refusing 422 PR adoption without trusted identity context and persisted expectedCommitSha',
+          );
         }
+
+        const lookup = await this.findPullRequestsByBranch(owner, repo, headBranch, token);
+        if (lookup.status === 'failed') {
+          throw new GitHubPullRequestLookupError(lookup.reason, lookup.detail, lookup.statusCode);
+        }
+        if (lookup.status === 'incomplete') {
+          throw new GitHubPullRequestLookupError(lookup.reason, lookup.detail);
+        }
+
+        const adoption = selectAdoptablePr(lookup.candidates, {
+          expectedTenantId: identityContext.expectedTenantId,
+          expectedPatchId: identityContext.expectedPatchId,
+          expectedBranch: identityContext.expectedBranch,
+          expectedBaseBranch: identityContext.expectedBaseBranch,
+          expectedCommitSha: identityContext.expectedCommitSha,
+          expectedRepositoryFullName: identityContext.expectedRepositoryFullName,
+          expectedGithubInstallationId: identityContext.expectedGithubInstallationId,
+          observedGithubInstallationId: identityContext.observedGithubInstallationId,
+          candidateRepositoryFullName: `${owner}/${repo}`,
+          requireProductionMetadata: identityContext.requireProductionMetadata,
+        });
+        if (!adoption.ok) {
+          throw new PrIdentityMismatchError(adoption.reason, adoption.detail);
+        }
+        return { ...adoption.pr, adoptedAfterCreateConflict: true };
       }
       throw new Error(`GitHub PR creation failed with ${response.status}: ${err}`);
     }
@@ -788,9 +1115,11 @@ export class GitHubClient {
       url: string;
       html_url: string;
       head: { sha: string; ref: string };
+      base?: { ref: string };
       title: string;
       body: string;
       state: 'open' | 'closed';
+      draft?: boolean;
     };
 
     return {
@@ -798,10 +1127,12 @@ export class GitHubClient {
       url: data.url,
       htmlUrl: data.html_url,
       branch: data.head.ref,
+      baseBranch: data.base?.ref,
       commitSha: data.head.sha,
       title: data.title,
       body: data.body,
       state: data.state,
+      isDraft: data.draft ?? true,
     };
   }
 
@@ -928,4 +1259,15 @@ export class GitHubClient {
     const secret = this.config?.webhookSecret;
     return verifyGitHubWebhookSignature(rawBody, signature, secret).valid;
   }
+}
+
+/** Parse GitHub Link header for rel="next". */
+export function parseGitHubNextLink(linkHeader: string | null | undefined): string | null {
+  if (!linkHeader) return null;
+  const parts = linkHeader.split(',');
+  for (const part of parts) {
+    const match = part.match(/<([^>]+)>\s*;\s*rel="?next"?/i);
+    if (match?.[1]) return match[1].trim();
+  }
+  return null;
 }

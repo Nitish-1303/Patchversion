@@ -5,6 +5,7 @@ import {
   InstallationRecord,
   RepositoryRecord,
   JobRecord,
+  JobType,
   FindingRecord,
   PatchRecord,
   ValidationRecord,
@@ -13,8 +14,20 @@ import {
   WatchTargetRecord,
   InstallationOnboardingState,
   DeliveryClaimRecord,
+  DeliveryOperationRecord,
   RepositoryScanResult,
 } from '@patchversion/shared';
+import type {
+  AcquireDeliveryOperationLeaseInput,
+  BeginCreatingPrPhaseInput,
+  BeginCreatingPrPhaseResult,
+  EnsureDeliveryOperationInput,
+  TransitionDeliveryOperationInput,
+} from './delivery-operation';
+import type {
+  DeliveryQuotaState,
+  MonthlyQuotaUsage,
+} from '../billing/quota';
 
 export interface IPersistenceStore {
   // Lifecycle
@@ -35,6 +48,14 @@ export interface IPersistenceStore {
     tenantId: string,
     sinceDate: Date,
   ): Promise<number> | number;
+  getMonthlyQuotaUsage?(
+    tenantId: string,
+    now?: Date,
+  ): Promise<MonthlyQuotaUsage> | MonthlyQuotaUsage;
+  getDeliveryQuotaState?(
+    tenantId: string,
+    patchId: string,
+  ): Promise<DeliveryQuotaState> | DeliveryQuotaState;
   createUser(
     tenantId: string,
     email: string,
@@ -172,8 +193,42 @@ export interface IPersistenceStore {
     tenantId: string,
     patchId: string,
     status: 'released' | 'completed',
+    expectedWorkerId?: string,
   ): Promise<void> | void;
   getDeliveryClaim(tenantId: string, patchId: string): Promise<DeliveryClaimRecord | null> | DeliveryClaimRecord | null;
+
+  // Durable delivery operations (S5.1 storage; no GitHub / recoverer)
+  getDeliveryOperation?(
+    tenantId: string,
+    patchId: string,
+  ): Promise<DeliveryOperationRecord | null> | DeliveryOperationRecord | null;
+  ensureDeliveryOperation?(
+    input: EnsureDeliveryOperationInput,
+  ): Promise<DeliveryOperationRecord> | DeliveryOperationRecord;
+  acquireDeliveryOperationLease?(
+    input: AcquireDeliveryOperationLeaseInput,
+  ): Promise<DeliveryOperationRecord> | DeliveryOperationRecord;
+  transitionDeliveryOperation?(
+    input: TransitionDeliveryOperationInput,
+  ): Promise<DeliveryOperationRecord> | DeliveryOperationRecord;
+  /**
+   * Atomic create-intent gate (H2): sets githubRequestPhase=creating_pr under a live
+   * worker lease. Only ok:true authorizes a GitHub PR POST. Never blind-retry after
+   * already_creating_pr or pr_number_present.
+   */
+  beginCreatingPrPhase?(
+    input: BeginCreatingPrPhaseInput,
+  ): Promise<BeginCreatingPrPhaseResult> | BeginCreatingPrPhaseResult;
+  /**
+   * Release reserved quota for a confirmed `failed_terminal` operation only when
+   * remote PR absence is proven: no githubPrNumber, githubRequestPhase !== creating_pr,
+   * and reconcileStatus is not inconclusive. Never use for unresolved_manual_review
+   * or ambiguous / unproven create outcomes. Uses full M4/M5 retain semantics.
+   */
+  releaseQuotaForFailedTerminalOperation?(
+    tenantId: string,
+    patchId: string,
+  ): Promise<void> | void;
 
   // Watch Targets
   listWatchTargets(tenantId: string): Promise<WatchTargetRecord[]> | WatchTargetRecord[];
@@ -201,10 +256,32 @@ export interface IPersistenceStore {
     status: string;
   } | null;
 
-  // Jobs — tenant ownership required (no job-id-only auth)
+  // Jobs — tenant ownership and worker lease fencing required (no job-id-only auth)
+  createJob<TPayload = unknown>(
+    tenantId: string,
+    repositoryId: string,
+    type: JobType,
+    payload: TPayload,
+    maxAttempts?: number,
+  ): Promise<JobRecord<TPayload>> | JobRecord<TPayload>;
+  getJob(tenantId: string, jobId: string): Promise<JobRecord | null> | JobRecord | null;
+  listJobs(tenantId: string, repositoryId?: string): Promise<JobRecord[]> | JobRecord[];
   claimNextJob(tenantId: string, workerId: string): Promise<JobRecord | null> | JobRecord | null;
-  completeJob(tenantId: string, jobId: string, result?: unknown): Promise<void> | void;
-  failJob(tenantId: string, jobId: string, error: string, retryable?: boolean): Promise<void> | void;
+  renewJobLease(tenantId: string, jobId: string, workerId: string): Promise<JobRecord> | JobRecord;
+  completeJob(
+    tenantId: string,
+    jobId: string,
+    result?: unknown,
+    workerId?: string,
+  ): Promise<void> | void;
+  failJob(
+    tenantId: string,
+    jobId: string,
+    error: string,
+    retryable?: boolean,
+    retryDelayMs?: number,
+    workerId?: string,
+  ): Promise<void> | void;
 
   // Repository Scans & Dependency Mapping
   saveScanResult(tenantId: string, repositoryId: string, result: RepositoryScanResult): Promise<void> | void;

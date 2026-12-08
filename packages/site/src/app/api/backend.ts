@@ -167,6 +167,8 @@ export function getGitHubClient(): GitHubClient {
 
 export function setGitHubClient(client: GitHubClient | null): void {
   githubInstance = client;
+  // Drop cached orchestrator so the next getOrchestrator() binds the injected client.
+  orchestratorInstance = null;
 }
 
 export function getOrchestrator(): WorkflowOrchestrator {

@@ -15,7 +15,12 @@ import {
   RepositoryScanResult,
 } from '@patchversion/shared';
 import { IPersistenceStore } from '../db/store-interface';
-import { GitHubClient, CreatedPullRequest } from '../github/client';
+import {
+  GitHubClient,
+  CreatedPullRequest,
+  GitHubPullRequestLookupError,
+  type CreatePullRequestIdentityContext,
+} from '../github/client';
 import { UsageMapper } from '../usage-map/mapper';
 import { FixGenerator } from '../fix-generator/generator';
 import { PRBot } from '../pr-bot/bot';
@@ -44,9 +49,71 @@ import {
 import { isIndependentlyQualifiedIsolation } from '../sandbox/provider-adapter';
 import {
   assertMonthlyPrQuotaAvailable,
+  verifyPostClaimQuotaAuthorization,
   QuotaExceededError,
   startOfUtcMonth,
 } from '../billing/quota';
+import {
+  PatchPrConflictError,
+  DeliveryReservationInvariantError,
+} from './delivery-errors';
+import type { DeliveryOperationRecord, DeliveryOperationStatus } from '@patchversion/shared';
+import {
+  DeliveryOperationConflictError,
+  DeliveryOperationLeaseError,
+  DeliveryOperationTransitionError,
+  isDeliveryOperationRecoverable,
+  isTerminalDeliveryOperationStatus,
+} from '../db/delivery-operation';
+import type { TransitionDeliveryOperationInput } from '../db/delivery-operation';
+import { JobLeaseError, JobTransitionError } from '../db/job-queue';
+import { RepositoryAuthorizationError } from '../github/repository-authorization';
+import {
+  PrIdentityMismatchError,
+  selectAdoptablePr,
+  type PrIdentityFailureReason,
+} from '../pr-bot/identity-marker';
+
+export { PatchPrConflictError } from './delivery-errors';
+
+const DELIVERY_OP_LEASE_SECONDS = 180;
+const DELIVERY_OP_RESERVATION_EXTEND_SECONDS = 180;
+
+function isAmbiguousGithubDeliveryError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const name = err instanceof Error ? err.name : '';
+  if (/timeout|timed out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|socket hang up|network|fetch failed|AbortError/i.test(msg)) {
+    return true;
+  }
+  if (/AbortError/i.test(name)) return true;
+  // 401/403/404 may be terminal only when create never entered creating_pr (gated by caller).
+  if (/GitHub PR creation failed with (401|403|404)/i.test(msg)) return false;
+  // 429, other 4xx, and 5xx after a create attempt are ambiguous (no blind re-POST).
+  if (/GitHub PR creation failed with \d+/i.test(msg)) return true;
+  return false;
+}
+
+function isConfirmedTerminalPreRemoteError(err: unknown): boolean {
+  if (err instanceof PatchPrConflictError) return true;
+  if (err instanceof DeliveryOperationConflictError) return true;
+  if (err instanceof QuotaExceededError) return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /lacks valid explicit human approval/i.test(msg) ||
+    /Approval is stale/i.test(msg) ||
+    /does not have a verified passing validation/i.test(msg) ||
+    /patch diff is empty/i.test(msg) ||
+    /GitHub App installation is not active/i.test(msg) ||
+    /GitHub App installation not found/i.test(msg) ||
+    /Unauthorized/i.test(msg) ||
+    /Finding .* not found/i.test(msg) ||
+    /Repository .* not found/i.test(msg) ||
+    /Mismatched PR (branch|base branch)/i.test(msg) ||
+    /does not contain a migration patch commit/i.test(msg) ||
+    // Only treat as terminal when caller confirms creating_pr was never entered.
+    /GitHub PR creation failed with (401|403|404)/i.test(msg)
+  );
+}
 
 export interface IRunner {
   proveLoop(repoPath: string, change: ChangeRecord, impact: ImpactAnalysis, fixDiff: string): Promise<ProveResult>;
@@ -94,7 +161,8 @@ export class WorkflowOrchestrator {
         ? path.join(os.tmpdir(), '.patchversion-state')
         : path.join(process.cwd(), '.patchversion-state'));
     this.prBot = new PRBot(new StateStore(stateDir));
-    this.workerId = options?.workerId ?? `worker_${process.pid}`;
+    const normalizedWorkerId = options?.workerId?.trim();
+    this.workerId = normalizedWorkerId || `worker_${process.pid}`;
     this.executionProvider = options?.executionProvider ?? new UnavailableExecutionProvider();
   }
 
@@ -454,54 +522,287 @@ export class WorkflowOrchestrator {
       throw new Error('Unauthorized: user cannot deliver PR for tenant');
     }
 
-    const inFlightKey = `${tenantId}:${patchId}`;
-    if (this.inFlightDeliveries.has(inFlightKey)) {
-      throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
-    }
-
     const patch = await this.db.getPatch(tenantId, patchId);
     if (!patch) throw new Error(`Patch ${patchId} not found`);
 
-    // Idempotency check: don't create duplicate PRs if already delivered
+    // Idempotency: return existing PR only for THIS patchId. A sibling patch on
+    // the same finding must not receive another patch's PR as a success result.
     const existingPr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
     if (existingPr) {
-      return existingPr;
+      if (existingPr.patchId === patchId) {
+        return existingPr;
+      }
+      throw new PatchPrConflictError({
+        findingId: patch.findingId,
+        requestedPatchId: patchId,
+        existingPatchId: existingPr.patchId,
+        existingPullRequestId: existingPr.id,
+      });
+    }
+
+    // Single-process serialization: patch key + finding key so sibling patches
+    // cannot both enter delivery before either PR is persisted.
+    const patchInFlightKey = `${tenantId}:patch:${patchId}`;
+    const findingInFlightKey = `${tenantId}:finding:${patch.findingId}`;
+    if (this.inFlightDeliveries.has(patchInFlightKey)) {
+      throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
+    }
+    if (this.inFlightDeliveries.has(findingInFlightKey)) {
+      const inFlightPr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
+      if (inFlightPr) {
+        if (inFlightPr.patchId === patchId) {
+          return inFlightPr;
+        }
+        throw new PatchPrConflictError({
+          findingId: patch.findingId,
+          requestedPatchId: patchId,
+          existingPatchId: inFlightPr.patchId,
+          existingPullRequestId: inFlightPr.id,
+        });
+      }
+      throw new Error(
+        `Pull request delivery is already in progress for finding ${patch.findingId}`,
+      );
     }
 
     if (!patch.diffContent || !patch.diffContent.trim()) {
       throw new Error('Cannot deliver pull request: patch diff is empty');
     }
 
-    // B8: enforce monthly PR quota before accepting delivery work
+    // B8 + Batch 4A: enforce monthly PR quota before accepting delivery work,
+    // while honoring verified same/prior-month reserved slots, prior-month unlimited ops,
+    // Option 3A terminal refusal, and fail-closed reservation invariant checks.
     const tenant = await this.db.getTenant(tenantId);
     if (!tenant) throw new Error(`Tenant ${tenantId} not found`);
-    const usedThisMonth =
-      typeof this.db.getMonthlyPullRequestCount === 'function'
-        ? await this.db.getMonthlyPullRequestCount(tenantId, startOfUtcMonth())
-        : 0;
-    try {
-      assertMonthlyPrQuotaAvailable({ plan: tenant.plan, usedThisMonth });
-    } catch (err) {
-      if (err instanceof QuotaExceededError) throw err;
-      throw err;
-    }
-
-    const claimed = await this.db.claimDelivery(tenantId, patchId, this.workerId);
-    if (!claimed) {
-      const racePr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
-      if (racePr) return racePr;
-      throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
-    }
-    this.inFlightDeliveries.add(inFlightKey);
-    let success = false;
-
-    try {
-      // Re-check quota inside the claim window to reduce concurrent oversubscribe races.
-      const usedAfterClaim =
+    let usedThisMonth = 0;
+    if (typeof this.db.getDeliveryQuotaState === 'function') {
+      const preState = await this.db.getDeliveryQuotaState(tenantId, patchId);
+      if (preState.eligibility.decision === 'fail_closed_invariant') {
+        throw new DeliveryReservationInvariantError({
+          reason: preState.eligibility.reason,
+          tenantId,
+          patchId,
+          reservationId: preState.eligibility.reservationId,
+          actualTenantId: preState.eligibility.actualTenantId,
+          actualPatchId: preState.eligibility.actualPatchId,
+          message: preState.eligibility.message,
+        });
+      }
+      if (preState.eligibility.decision === 'terminal_operation') {
+        if (preState.eligibility.operationStatus === 'unresolved_manual_review') {
+          throw new Error(
+            `Delivery operation for patch ${patchId} requires manual review; refusing automatic retry`,
+          );
+        }
+        if (preState.eligibility.operationStatus === 'failed_terminal') {
+          throw new Error(`Delivery operation for patch ${patchId} is terminal; refusing retry`);
+        }
+        if (preState.eligibility.operationStatus === 'local_persisted') {
+          const persisted = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
+          if (persisted && persisted.patchId === patchId) {
+            return persisted;
+          }
+          throw new DeliveryReservationInvariantError({
+            reason: 'operation_ownership_mismatch',
+            tenantId,
+            patchId,
+            message: `Delivery operation for patch ${patchId} is local_persisted without a persisted pull request`,
+          });
+        }
+      }
+      const bypassPreQuotaCheck =
+        preState.eligibility.decision === 'reuse_reserved' ||
+        preState.eligibility.decision === 'reuse_prior_unlimited_period';
+      if (!bypassPreQuotaCheck) {
+        usedThisMonth =
+          typeof this.db.getMonthlyPullRequestCount === 'function'
+            ? await this.db.getMonthlyPullRequestCount(
+                tenantId,
+                new Date(preState.currentPeriodStart),
+              )
+            : 0;
+        assertMonthlyPrQuotaAvailable({ plan: tenant.plan, usedThisMonth });
+      }
+    } else {
+      usedThisMonth =
         typeof this.db.getMonthlyPullRequestCount === 'function'
           ? await this.db.getMonthlyPullRequestCount(tenantId, startOfUtcMonth())
-          : usedThisMonth;
-      assertMonthlyPrQuotaAvailable({ plan: tenant.plan, usedThisMonth: usedAfterClaim });
+          : 0;
+      assertMonthlyPrQuotaAvailable({ plan: tenant.plan, usedThisMonth });
+    }
+
+    if (
+      typeof this.db.ensureDeliveryOperation !== 'function' ||
+      typeof this.db.acquireDeliveryOperationLease !== 'function' ||
+      typeof this.db.transitionDeliveryOperation !== 'function' ||
+      typeof this.db.beginCreatingPrPhase !== 'function'
+    ) {
+      throw new Error('Durable delivery operation APIs are required for PR delivery');
+    }
+
+    // Unexpected DB errors from claimDelivery must propagate (not become "in progress").
+    // Claim TTL must be >= operation lease so claim expiry cannot outrace an in-flight create (H2).
+    const claimed = await this.db.claimDelivery(
+      tenantId,
+      patchId,
+      this.workerId,
+      DELIVERY_OP_LEASE_SECONDS,
+    );
+    if (!claimed) {
+      const racePr = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
+      if (racePr) {
+        if (racePr.patchId === patchId) {
+          return racePr;
+        }
+        throw new PatchPrConflictError({
+          findingId: patch.findingId,
+          requestedPatchId: patchId,
+          existingPatchId: racePr.patchId,
+          existingPullRequestId: racePr.id,
+        });
+      }
+      // Option 3A + H2: identify terminal operations first, then ambiguous creating_pr refusal.
+      const blockedOp =
+        typeof this.db.getDeliveryOperation === 'function'
+          ? await this.db.getDeliveryOperation(tenantId, patchId)
+          : null;
+      if (blockedOp?.status === 'unresolved_manual_review') {
+        throw new Error(
+          `Delivery operation for patch ${patchId} requires manual review; refusing automatic retry`,
+        );
+      }
+      if (blockedOp?.status === 'failed_terminal') {
+        throw new Error(`Delivery operation for patch ${patchId} is terminal; refusing retry`);
+      }
+      if (blockedOp?.status === 'local_persisted') {
+        const persisted = await this.db.getPullRequestByFinding(tenantId, patch.findingId);
+        if (persisted && persisted.patchId === patchId) {
+          return persisted;
+        }
+        throw new DeliveryReservationInvariantError({
+          reason: 'operation_ownership_mismatch',
+          tenantId,
+          patchId,
+          message: `Delivery operation for patch ${patchId} is local_persisted without a persisted pull request`,
+        });
+      }
+      if (
+        blockedOp &&
+        (blockedOp.githubRequestPhase === 'creating_pr' || blockedOp.githubPrNumber != null)
+      ) {
+        throw new Error(
+          `Delivery operation for patch ${patchId} is awaiting reconciliation after an ambiguous GitHub create; refusing blind PR creation retry`,
+        );
+      }
+      // Another worker may hold claim/op lease — surface as in-progress (not success).
+      throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
+    }
+    this.inFlightDeliveries.add(patchInFlightKey);
+    this.inFlightDeliveries.add(findingInFlightKey);
+    let success = false;
+    let deliveryOp: DeliveryOperationRecord | null = null;
+    /** When true, remote create may have succeeded — never release quota / never blind re-create. */
+    let remoteCreateAmbiguous = false;
+    let reachedRemotePrOpened = false;
+    /**
+     * Per-invocation attempt accounting (B2.1):
+     * attemptCount tracks failed delivery attempts requiring retry or reconciliation,
+     * NOT every GitHub HTTP POST. Verified 422 adoptions completing delivery remain +0.
+     * Pre-operation validation failures, lease-acquire failures, and refusal guards remain +0.
+     */
+    let leaseAcquired = false;
+    let attemptRecorded = false;
+    let failureTransitionRecorded = false;
+    let skipFailureTransition = false;
+    /** Explicit ownership-transfer guard: never release or mutate another worker's claim/reservation. */
+    let skipReleaseClaimOnExit = false;
+
+    const assertDeliveryAuthorization = async (opts: {
+      requireOperationLease: boolean;
+    }): Promise<void> => {
+      if (typeof this.db.getDeliveryQuotaState === 'function') {
+        const state = await this.db.getDeliveryQuotaState(tenantId, patchId);
+        const auth = verifyPostClaimQuotaAuthorization(state, {
+          tenantId,
+          patchId,
+          workerId: this.workerId,
+          requireOperationLease: opts.requireOperationLease,
+        });
+        if (!auth.ok) {
+          if (auth.skipReleaseClaim) {
+            skipReleaseClaimOnExit = true;
+          }
+          if (auth.ownershipTransferred) {
+            skipFailureTransition = true;
+          }
+          throw auth.error;
+        }
+        if (auth.fallbackToCountCheck && !opts.requireOperationLease) {
+          // Narrow pre-006 compatibility fallback when pr_quota_reservations table does not exist.
+          const usedAfterClaim =
+            typeof this.db.getMonthlyPullRequestCount === 'function'
+              ? await this.db.getMonthlyPullRequestCount(
+                  tenantId,
+                  new Date(state.currentPeriodStart),
+                )
+              : usedThisMonth;
+          assertMonthlyPrQuotaAvailable({ plan: tenant.plan, usedThisMonth: usedAfterClaim });
+        }
+        return;
+      }
+
+      // Narrow fallback for minimal unit-test mocks without getDeliveryQuotaState.
+      if (typeof this.db.getDeliveryClaim === 'function') {
+        const claim = await this.db.getDeliveryClaim(tenantId, patchId);
+        if (claim) {
+          if (claim.workerId !== this.workerId) {
+            skipReleaseClaimOnExit = true;
+            skipFailureTransition = true;
+            throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
+          }
+          if (claim.status !== 'active' || new Date(claim.expiresAt).getTime() <= Date.now()) {
+            throw new Error(`Delivery claim is no longer valid for patch ${patchId}`);
+          }
+        }
+      }
+      if (!opts.requireOperationLease) {
+        const usedAfterClaim =
+          typeof this.db.getMonthlyPullRequestCount === 'function'
+            ? await this.db.getMonthlyPullRequestCount(tenantId, startOfUtcMonth())
+            : usedThisMonth;
+        assertMonthlyPrQuotaAvailable({ plan: tenant.plan, usedThisMonth: usedAfterClaim });
+      }
+    };
+
+    const transitionOp = async (
+      fromStatus: DeliveryOperationStatus,
+      toStatus: DeliveryOperationStatus,
+      extra: Partial<
+        Omit<
+          TransitionDeliveryOperationInput,
+          'tenantId' | 'patchId' | 'workerId' | 'fromStatus' | 'toStatus'
+        >
+      > = {},
+    ) => {
+      deliveryOp = await this.db.transitionDeliveryOperation!({
+        tenantId,
+        patchId,
+        workerId: this.workerId,
+        fromStatus,
+        toStatus,
+        reservationExtendSeconds: DELIVERY_OP_RESERVATION_EXTEND_SECONDS,
+        ...extra,
+      });
+      if (extra.incrementAttempt) {
+        attemptRecorded = true;
+      }
+      return deliveryOp;
+    };
+
+    try {
+      // Authoritative post-claim verification: validate claim ownership/validity and secured
+      // reservation identity/linkage rather than re-checking persisted PR counts against limit.
+      await assertDeliveryAuthorization({ requireOperationLease: false });
 
       const finding = await this.db.getFinding(tenantId, patch.findingId);
       if (!finding) throw new Error(`Finding ${patch.findingId} not found`);
@@ -509,13 +810,10 @@ export class WorkflowOrchestrator {
       const repo = await this.db.getRepository(tenantId, finding.repositoryId);
       if (!repo) throw new Error(`Repository ${finding.repositoryId} not found`);
 
-      // Verify active explicit approval
       const activeApproval = await this.db.getActiveApproval(tenantId, patchId);
       if (!activeApproval) {
         throw new Error('Cannot deliver pull request: patch lacks valid explicit human approval');
       }
-
-      // Verify diff hash hasn't drifted
       if (activeApproval.diffHashAtApproval !== patch.diffHash) {
         throw new Error('Approval is stale: diff hash has drifted since approval was given');
       }
@@ -525,17 +823,16 @@ export class WorkflowOrchestrator {
         throw new Error('Cannot deliver PR: patch does not have a verified passing validation');
       }
 
-      // Prepare PR title and body with real evidence
       const preparedPr = this.prBot.preparePR(
         finding.changeRecord,
         finding.impactAnalysis,
         validation.proof,
+        { tenantId, patchId },
       );
 
       const branchName = `patchversion/${finding.packageName}-${finding.toVersion}`;
       const baseBranch = repo.defaultBranch || 'main';
 
-      // Get GitHub installation token if available
       const inst = await this.db.getInstallation(tenantId, repo.installationId);
       if (inst && inst.status !== 'active') {
         throw new Error(`Cannot deliver pull request: GitHub App installation is not active or has been deleted for repository ${repo.fullName}`);
@@ -545,68 +842,397 @@ export class WorkflowOrchestrator {
       }
       const token = (inst && this.github.isConfigured()) ? await this.github.getInstallationToken(inst.githubInstallationId) : '';
 
-      // Reconcile existing PR for repo and head branch on GitHub before creating
-      const existingGitHubPr = await this.github.findPullRequestByBranch(repo.owner, repo.name, branchName, token);
+      // Shared durable operation for API / job / orchestrator entry points.
+      deliveryOp = await this.db.ensureDeliveryOperation!({
+        tenantId,
+        patchId,
+        branchName,
+        githubInstallationId: inst?.githubInstallationId,
+      });
+
+      if (deliveryOp.status === 'local_persisted') {
+        const persisted = await this.db.getPullRequestByFinding(tenantId, finding.id);
+        if (persisted && persisted.patchId === patchId) {
+          success = true;
+          return persisted;
+        }
+      }
+      if (deliveryOp.status === 'unresolved_manual_review') {
+        throw new Error(
+          `Delivery operation for patch ${patchId} requires manual review; refusing automatic retry`,
+        );
+      }
+      if (deliveryOp.status === 'failed_terminal') {
+        throw new Error(`Delivery operation for patch ${patchId} is terminal; refusing retry`);
+      }
+
+      try {
+        deliveryOp = await this.db.acquireDeliveryOperationLease!({
+          tenantId,
+          patchId,
+          workerId: this.workerId,
+          leaseSeconds: DELIVERY_OP_LEASE_SECONDS,
+          reservationExtendSeconds: DELIVERY_OP_RESERVATION_EXTEND_SECONDS,
+        });
+        leaseAcquired = true;
+      } catch (err) {
+        if (err instanceof DeliveryOperationLeaseError) {
+          if (err.holderWorkerId && err.holderWorkerId !== this.workerId) {
+            skipReleaseClaimOnExit = true;
+          }
+          throw new Error(`Pull request delivery is already in progress for patch ${patchId}`);
+        }
+        throw err;
+      }
+
       let createdPr: CreatedPullRequest;
 
-      if (existingGitHubPr) {
-        // Confirm repo and head branch before adopting
-        if (existingGitHubPr.branch !== branchName) {
-          throw new Error(`Mismatched PR branch on GitHub: expected ${branchName}, found ${existingGitHubPr.branch}`);
+      // Resume persist-only path when remote PR already recorded on the operation.
+      if (
+        (deliveryOp.status === 'remote_pr_opened' ||
+          (deliveryOp.status === 'failed_needs_reconcile' && deliveryOp.githubPrNumber)) &&
+        deliveryOp.githubPrNumber &&
+        deliveryOp.githubPrUrl
+      ) {
+        reachedRemotePrOpened = true;
+        createdPr = {
+          number: deliveryOp.githubPrNumber,
+          url: deliveryOp.githubPrUrl,
+          htmlUrl: deliveryOp.githubPrUrl,
+          branch: deliveryOp.branchName,
+          commitSha: deliveryOp.commitSha || deliveryOp.expectedCommitSha || '',
+          title: preparedPr.title,
+          body: preparedPr.body,
+          state: 'open',
+          isDraft: true,
+        };
+        if (deliveryOp.status === 'failed_needs_reconcile') {
+          await transitionOp('failed_needs_reconcile', 'remote_pr_opened', {
+            githubPrNumber: deliveryOp.githubPrNumber,
+            githubPrUrl: deliveryOp.githubPrUrl,
+            commitSha: createdPr.commitSha,
+          });
         }
-        if (existingGitHubPr.baseBranch && existingGitHubPr.baseBranch !== baseBranch) {
-          throw new Error(`Mismatched PR base branch on GitHub: expected ${baseBranch}, found ${existingGitHubPr.baseBranch}`);
-        }
-        if (existingGitHubPr.state === 'closed') {
-          existingGitHubPr.deliveryBlockedReason = 'Closed on GitHub';
-        }
-        // Existing PR must already contain a distinct patch commit (not just base).
-        const baseSha = await this.github.getBranchHeadSha(repo.owner, repo.name, baseBranch, token);
-        if (!existingGitHubPr.commitSha || existingGitHubPr.commitSha === baseSha) {
-          throw new Error(
-            'Existing draft PR head matches base revision and does not contain a migration patch commit',
-          );
-        }
-        createdPr = existingGitHubPr;
+      } else if (deliveryOp.githubRequestPhase === 'creating_pr') {
+        // H2: any status with creating_pr blocks a second POST (in-flight or stranded).
+        // Refusal guard: do not mutate diagnostics or increment attemptCount in outer catch.
+        skipFailureTransition = true;
+        throw new Error(
+          `Delivery operation for patch ${patchId} is awaiting reconciliation after an ambiguous GitHub create; refusing blind PR creation retry`,
+        );
       } else {
-        // Create branch from HEAD, commit the actual patch, then open draft PR.
-        const baseSha = await this.github.getBranchHeadSha(repo.owner, repo.name, baseBranch, token);
-        await this.github.createBranch(repo.owner, repo.name, branchName, baseSha, token);
-
-        const committed = await this.github.commitPatchToBranch({
-          owner: repo.owner,
-          repo: repo.name,
-          branch: branchName,
-          baseSha,
-          unifiedDiff: patch.diffContent,
-          message: preparedPr.title,
-          token,
-        });
-        if (!committed.commitSha || committed.commitSha === baseSha) {
-          throw new Error('Patch commit did not advance the branch head beyond the base revision');
-        }
-        if (!committed.files.length) {
-          throw new Error('Patch commit produced no changed files');
-        }
-
-        // Create real GitHub Pull Request (handles 422 internally if PR already exists)
-        createdPr = await this.github.createPullRequest(
+        // S5.3: GET only for candidate identity verification. Empty complete GET ≠ proof of
+        // absence for ambiguous creates (those are blocked above via creating_pr).
+        // Failed/incomplete lookups must never authorize create or adopt.
+        const lookup = await this.github.findPullRequestsByBranch(
           repo.owner,
           repo.name,
-          preparedPr.title,
-          preparedPr.body,
           branchName,
-          baseBranch,
           token,
         );
 
-        if (createdPr.commitSha !== committed.commitSha) {
-          // Prefer the verified patch commit SHA we just created.
-          createdPr = { ...createdPr, commitSha: committed.commitSha };
+        const productionGithubPath = this.github.isConfigured() && !repo.isDemo;
+
+        const identityBase: CreatePullRequestIdentityContext = {
+          expectedTenantId: tenantId,
+          expectedPatchId: patchId,
+          expectedBranch: branchName,
+          expectedBaseBranch: baseBranch,
+          expectedCommitSha: deliveryOp.expectedCommitSha || '',
+          expectedRepositoryFullName: repo.fullName,
+          expectedGithubInstallationId:
+            deliveryOp.githubInstallationId ?? inst?.githubInstallationId ?? null,
+          observedGithubInstallationId: inst?.githubInstallationId ?? null,
+          requireProductionMetadata: productionGithubPath,
+        };
+
+        const escalateIdentityFailure = async (
+          reason: PrIdentityFailureReason,
+          detail: string,
+          opts?: { keepCreatingPr?: boolean },
+        ): Promise<never> => {
+          const fromStatus = deliveryOp!.status as DeliveryOperationStatus;
+          const phaseExtra = opts?.keepCreatingPr
+            ? { githubRequestPhase: 'creating_pr' as const }
+            : {};
+          if (fromStatus !== 'failed_needs_reconcile' && fromStatus !== 'unresolved_manual_review') {
+            await transitionOp(fromStatus, 'failed_needs_reconcile', {
+              lastError: detail,
+              lastErrorCode: `pr_identity_${reason}`,
+              reconcileStatus: 'mismatched',
+              incrementAttempt: true,
+              ...phaseExtra,
+              // Never write observed remote SHA into expectedCommitSha.
+              // Never persist unverified githubPrNumber / githubPrUrl.
+            });
+          } else if (fromStatus === 'failed_needs_reconcile') {
+            await transitionOp('failed_needs_reconcile', 'failed_needs_reconcile', {
+              lastError: detail,
+              lastErrorCode: `pr_identity_${reason}`,
+              reconcileStatus: 'mismatched',
+              incrementAttempt: true,
+              ...phaseExtra,
+            });
+          }
+          if (deliveryOp!.status !== 'unresolved_manual_review') {
+            await transitionOp('failed_needs_reconcile', 'unresolved_manual_review', {
+              lastError: detail,
+              lastErrorCode: `pr_identity_${reason}`,
+              reconcileStatus: 'mismatched',
+              ...phaseExtra,
+            });
+          }
+          failureTransitionRecorded = true;
+          throw new PrIdentityMismatchError(reason, detail);
+        };
+
+        if (lookup.status !== 'complete') {
+          await escalateIdentityFailure(
+            lookup.status === 'failed' ? 'lookup_failed' : 'lookup_incomplete',
+            lookup.detail || `GitHub PR lookup ${lookup.status} (${lookup.reason})`,
+          );
+        }
+
+        const candidatePrs = lookup.candidates;
+
+        if (candidatePrs.length > 0) {
+          const adoption = selectAdoptablePr(candidatePrs, {
+            ...identityBase,
+            expectedCommitSha: deliveryOp.expectedCommitSha,
+            candidateRepositoryFullName: `${repo.owner}/${repo.name}`,
+          });
+
+          if (!adoption.ok) {
+            await escalateIdentityFailure(adoption.reason, adoption.detail);
+          }
+          // escalateIdentityFailure never returns; narrow for TypeScript.
+          if (!('pr' in adoption)) {
+            throw new Error('unreachable: adoption missing pr after identity success');
+          }
+
+          createdPr = adoption.pr;
+          // Persist observed commitSha for the record only — never overwrite expectedCommitSha.
+          const fromStatus = deliveryOp.status as DeliveryOperationStatus;
+          if (fromStatus === 'claimed') {
+            await transitionOp('claimed', 'remote_branch_ensured', {
+              githubRequestPhase: 'none',
+              reconcileStatus: 'matched',
+            });
+            await transitionOp('remote_branch_ensured', 'remote_pr_opened', {
+              githubPrNumber: createdPr.number,
+              githubPrUrl: createdPr.htmlUrl,
+              commitSha: createdPr.commitSha,
+              githubRequestPhase: 'none',
+              reconcileStatus: 'matched',
+            });
+          } else if (fromStatus === 'remote_branch_ensured') {
+            await transitionOp('remote_branch_ensured', 'remote_pr_opened', {
+              githubPrNumber: createdPr.number,
+              githubPrUrl: createdPr.htmlUrl,
+              commitSha: createdPr.commitSha,
+              githubRequestPhase: 'none',
+              reconcileStatus: 'matched',
+            });
+          } else if (fromStatus === 'failed_needs_reconcile') {
+            await transitionOp('failed_needs_reconcile', 'remote_pr_opened', {
+              githubPrNumber: createdPr.number,
+              githubPrUrl: createdPr.htmlUrl,
+              commitSha: createdPr.commitSha,
+              githubRequestPhase: 'none',
+              reconcileStatus: 'matched',
+            });
+          } else {
+            await escalateIdentityFailure(
+              'no_identity_match',
+              `Cannot adopt PR from delivery status ${fromStatus}`,
+            );
+          }
+          reachedRemotePrOpened = true;
+        } else {
+          // Complete empty lookup — create only when durable CAS independently authorizes.
+          const baseSha = await this.github.getBranchHeadSha(repo.owner, repo.name, baseBranch, token);
+          await this.github.createBranch(repo.owner, repo.name, branchName, baseSha, token);
+
+          const committed = await this.github.commitPatchToBranch({
+            owner: repo.owner,
+            repo: repo.name,
+            branch: branchName,
+            baseSha,
+            unifiedDiff: patch.diffContent,
+            message: preparedPr.title,
+            token,
+          });
+          if (!committed.commitSha || committed.commitSha === baseSha) {
+            throw new Error('Patch commit did not advance the branch head beyond the base revision');
+          }
+          if (!committed.files.length) {
+            throw new Error('Patch commit produced no changed files');
+          }
+
+          // Persist expectedCommitSha from our own commit before any PR create/adopt.
+          if (deliveryOp.status === 'claimed') {
+            await transitionOp('claimed', 'remote_branch_ensured', {
+              expectedCommitSha: committed.commitSha,
+              githubRequestPhase: 'committing',
+            });
+          } else if (deliveryOp.status === 'remote_branch_ensured') {
+            await transitionOp('remote_branch_ensured', 'remote_branch_ensured', {
+              expectedCommitSha: committed.commitSha,
+              githubRequestPhase: 'committing',
+            });
+          } else if (deliveryOp.status === 'failed_needs_reconcile') {
+            await transitionOp('failed_needs_reconcile', 'failed_needs_reconcile', {
+              expectedCommitSha: committed.commitSha,
+              githubRequestPhase: 'committing',
+            });
+          }
+
+          identityBase.expectedCommitSha = committed.commitSha;
+
+          // Mandatory pre-POST safeguard: verify active delivery claim ownership & lease,
+          // delivery operation lease ownership & validity, and reservation ownership & validity
+          // BEFORE flipping creating_pr or issuing any GitHub POST.
+          await assertDeliveryAuthorization({ requireOperationLease: true });
+
+          // H2: atomic create-intent CAS — only ok:true authorizes GitHub POST.
+          const createIntent = await this.db.beginCreatingPrPhase!({
+            tenantId,
+            patchId,
+            workerId: this.workerId,
+            leaseSeconds: DELIVERY_OP_LEASE_SECONDS,
+            reservationExtendSeconds: DELIVERY_OP_RESERVATION_EXTEND_SECONDS,
+          });
+          if (!createIntent.ok) {
+            // Refusal guard: do not mutate diagnostics or increment attemptCount in outer catch.
+            skipFailureTransition = true;
+            if (
+              createIntent.reason === 'lease_lost' &&
+              createIntent.holderWorkerId &&
+              createIntent.holderWorkerId !== this.workerId
+            ) {
+              skipReleaseClaimOnExit = true;
+            }
+            if (
+              createIntent.reason === 'already_creating_pr' ||
+              createIntent.reason === 'pr_number_present'
+            ) {
+              throw new Error(
+                `Delivery operation for patch ${patchId} is awaiting reconciliation after an ambiguous GitHub create; refusing blind PR creation retry`,
+              );
+            }
+            throw new Error(
+              `Pull request delivery is already in progress for patch ${patchId}`,
+            );
+          }
+          deliveryOp = createIntent.operation;
+
+          // Final pre-POST check immediately before HTTP POST so a claim/lease takeover
+          // between CAS and POST cannot issue a stale GitHub POST.
+          await assertDeliveryAuthorization({ requireOperationLease: true });
+          remoteCreateAmbiguous = true;
+
+          try {
+            createdPr = await this.github.createPullRequest(
+              repo.owner,
+              repo.name,
+              preparedPr.title,
+              preparedPr.body,
+              branchName,
+              baseBranch,
+              token,
+              identityBase,
+            );
+          } catch (createErr) {
+            // 422 identity / lookup failures: UMR, retain quota, never persist unverified PR#.
+            // Keep creating_pr so a blind re-POST remains blocked.
+            if (
+              createErr instanceof PrIdentityMismatchError ||
+              createErr instanceof GitHubPullRequestLookupError
+            ) {
+              const reason: PrIdentityFailureReason =
+                createErr instanceof PrIdentityMismatchError
+                  ? createErr.reason
+                  : createErr.reason === 'pagination_limit' ||
+                      createErr.reason === 'malformed' ||
+                      createErr.reason === 'pagination_error'
+                    ? 'lookup_incomplete'
+                    : 'lookup_failed';
+              await escalateIdentityFailure(
+                reason,
+                createErr.message,
+                { keepCreatingPr: true },
+              );
+            }
+            // M3: once creating_pr is persisted, every other create failure is ambiguous until S5.4.
+            try {
+              await transitionOp(deliveryOp!.status, 'failed_needs_reconcile', {
+                githubRequestPhase: 'creating_pr',
+                lastError: createErr instanceof Error ? createErr.message : String(createErr),
+                lastErrorCode: isAmbiguousGithubDeliveryError(createErr)
+                  ? 'github_timeout'
+                  : 'github_create_uncertain',
+                incrementAttempt: true,
+                reconcileStatus: 'inconclusive',
+              });
+              failureTransitionRecorded = true;
+            } catch {
+              // Lease loss: leave creating_pr as persisted; outer catch must not overwrite (H1).
+            }
+            throw createErr;
+          }
+
+          // Identity-verified 422 adopt already matched expected SHA; never substitute remote for expected.
+          if (
+            !createdPr.adoptedAfterCreateConflict &&
+            createdPr.commitSha !== committed.commitSha
+          ) {
+            createdPr = { ...createdPr, commitSha: committed.commitSha };
+          }
+          if (
+            createdPr.adoptedAfterCreateConflict &&
+            createdPr.commitSha !== committed.commitSha
+          ) {
+            await escalateIdentityFailure(
+              'head_sha_mismatch',
+              `Verified 422 adoption SHA ${createdPr.commitSha} diverged from persisted expected ${committed.commitSha}`,
+              { keepCreatingPr: true },
+            );
+          }
+
+          await transitionOp(deliveryOp!.status, 'remote_pr_opened', {
+            githubPrNumber: createdPr.number,
+            githubPrUrl: createdPr.htmlUrl,
+            commitSha: createdPr.commitSha,
+            expectedCommitSha: committed.commitSha,
+            githubRequestPhase: 'none',
+            reconcileStatus: 'matched',
+          });
+          reachedRemotePrOpened = true;
+          remoteCreateAmbiguous = false;
         }
       }
 
-      // Save persistent Pull Request record idempotently without duplicate approval consumption
+      const preSavePr = await this.db.getPullRequestByFinding(tenantId, finding.id);
+      if (preSavePr) {
+        if (preSavePr.patchId === patchId) {
+          if (deliveryOp && deliveryOp.status !== 'local_persisted') {
+            await transitionOp(deliveryOp.status, 'local_persisted', {
+              githubPrNumber: preSavePr.githubPrNumber,
+              githubPrUrl: preSavePr.githubPrUrl,
+              commitSha: preSavePr.commitSha,
+            });
+          }
+          success = true;
+          return preSavePr;
+        }
+        throw new PatchPrConflictError({
+          findingId: finding.id,
+          requestedPatchId: patchId,
+          existingPatchId: preSavePr.patchId,
+          existingPullRequestId: preSavePr.id,
+        });
+      }
+
       const prRecord = await this.db.savePullRequest(tenantId, {
         repositoryId: repo.id,
         findingId: finding.id,
@@ -621,12 +1247,184 @@ export class WorkflowOrchestrator {
         deliveryBlockedReason: createdPr.deliveryBlockedReason,
       });
 
+      if (deliveryOp && deliveryOp.status !== 'local_persisted') {
+        await transitionOp(deliveryOp.status, 'local_persisted', {
+          githubPrNumber: createdPr.number,
+          githubPrUrl: createdPr.htmlUrl,
+          commitSha: createdPr.commitSha,
+        });
+      }
+
       success = true;
       return prRecord;
+    } catch (err) {
+      // Persist durable failure state only while we still own the operation lease (H1),
+      // and never double-increment attemptCount or overwrite already-recorded diagnostics (B2.1).
+      if (
+        deliveryOp &&
+        leaseAcquired &&
+        !skipFailureTransition &&
+        !failureTransitionRecorded &&
+        typeof this.db.transitionDeliveryOperation === 'function'
+      ) {
+        try {
+          const current =
+            (await this.db.getDeliveryOperation?.(tenantId, patchId)) || deliveryOp;
+          const partialIdentityEscalationRecorded =
+            attemptRecorded &&
+            current.status === 'failed_needs_reconcile' &&
+            current.reconcileStatus === 'mismatched';
+          if (
+            !partialIdentityEscalationRecorded &&
+            current.status !== 'local_persisted' &&
+            current.status !== 'failed_terminal' &&
+            current.status !== 'unresolved_manual_review'
+          ) {
+            const msg = err instanceof Error ? err.message : String(err);
+            const createPhaseActive =
+              remoteCreateAmbiguous || current.githubRequestPhase === 'creating_pr';
+            if (createPhaseActive || reachedRemotePrOpened || isAmbiguousGithubDeliveryError(err)) {
+              if (
+                current.status !== 'failed_needs_reconcile' ||
+                createPhaseActive ||
+                isAmbiguousGithubDeliveryError(err)
+              ) {
+                await this.db.transitionDeliveryOperation({
+                  tenantId,
+                  patchId,
+                  workerId: this.workerId,
+                  fromStatus: current.status,
+                  toStatus: 'failed_needs_reconcile',
+                  lastError: msg,
+                  lastErrorCode: isAmbiguousGithubDeliveryError(err)
+                    ? 'github_timeout'
+                    : 'persist_failed',
+                  githubRequestPhase: createPhaseActive
+                    ? 'creating_pr'
+                    : current.githubRequestPhase,
+                  reconcileStatus: 'inconclusive',
+                  incrementAttempt: !attemptRecorded,
+                  reservationExtendSeconds: DELIVERY_OP_RESERVATION_EXTEND_SECONDS,
+                });
+                attemptRecorded = true;
+              }
+            } else if (
+              isConfirmedTerminalPreRemoteError(err) &&
+              !createPhaseActive
+            ) {
+              // M3/M4: never terminal-release after creating_pr was entered.
+              await this.db.transitionDeliveryOperation({
+                tenantId,
+                patchId,
+                workerId: this.workerId,
+                fromStatus: current.status,
+                toStatus: 'failed_terminal',
+                lastError: msg,
+                lastErrorCode: err instanceof PatchPrConflictError ? 'conflict_finding' : 'validation',
+                incrementAttempt: !attemptRecorded,
+              });
+              attemptRecorded = true;
+              if (typeof this.db.releaseQuotaForFailedTerminalOperation === 'function') {
+                await this.db.releaseQuotaForFailedTerminalOperation(tenantId, patchId);
+              }
+            } else if (isDeliveryOperationRecoverable(current.status)) {
+              await this.db.transitionDeliveryOperation({
+                tenantId,
+                patchId,
+                workerId: this.workerId,
+                fromStatus: current.status,
+                toStatus: 'failed_needs_reconcile',
+                lastError: msg,
+                lastErrorCode: 'persist_failed',
+                incrementAttempt: !attemptRecorded,
+                reservationExtendSeconds: DELIVERY_OP_RESERVATION_EXTEND_SECONDS,
+              });
+              attemptRecorded = true;
+            }
+          }
+        } catch {
+          // Lease loss or transition failure: never mask the original delivery error (H1).
+        }
+      }
+      throw err;
     } finally {
-      this.inFlightDeliveries.delete(inFlightKey);
-      await this.db.releaseDeliveryClaim(tenantId, patchId, success ? 'completed' : 'released');
+      this.inFlightDeliveries.delete(patchInFlightKey);
+      this.inFlightDeliveries.delete(findingInFlightKey);
+      if (!skipReleaseClaimOnExit) {
+        let ownershipTransferred = false;
+        if (!success && typeof this.db.getDeliveryClaim === 'function') {
+          try {
+            const currentClaim = await this.db.getDeliveryClaim(tenantId, patchId);
+            if (
+              currentClaim &&
+              (currentClaim.workerId !== this.workerId || currentClaim.status === 'completed')
+            ) {
+              ownershipTransferred = true;
+            }
+          } catch {
+            // Store-level expectedWorkerId fencing still guards releaseDeliveryClaim.
+          }
+        }
+        if (!ownershipTransferred && this.workerId.trim().length > 0) {
+          await this.db.releaseDeliveryClaim(
+            tenantId,
+            patchId,
+            success ? 'completed' : 'released',
+            this.workerId,
+          );
+        }
+      }
     }
+  }
+
+  private async isRetryableJobError(job: JobRecord, err: unknown): Promise<boolean> {
+    // 1. Authoritative typed non-retryable errors
+    if (
+      err instanceof PatchPrConflictError ||
+      err instanceof DeliveryReservationInvariantError ||
+      err instanceof DeliveryOperationTransitionError ||
+      err instanceof DeliveryOperationConflictError ||
+      err instanceof PrIdentityMismatchError ||
+      err instanceof QuotaExceededError ||
+      err instanceof RepositoryAuthorizationError ||
+      err instanceof JobTransitionError
+    ) {
+      return false;
+    }
+
+    // 2. Stable machine-readable error codes
+    const code = typeof (err as { code?: unknown })?.code === 'string'
+      ? (err as { code: string }).code
+      : undefined;
+    if (
+      code === 'PATCH_PR_CONFLICT' ||
+      code === 'DELIVERY_RESERVATION_INVARIANT_VIOLATION' ||
+      code === 'PR_IDENTITY_MISMATCH' ||
+      code === 'QUOTA_EXCEEDED' ||
+      code === 'REPOSITORY_AUTHORIZATION_ERROR' ||
+      code === 'UNKNOWN_JOB_TYPE' ||
+      code === 'JOB_TRANSITION_ERROR'
+    ) {
+      return false;
+    }
+
+    // 3. Authoritative durable delivery_operation state for deliver_pr jobs
+    if (job.type === 'deliver_pr') {
+      const payload = job.payload as { patchId?: string } | null | undefined;
+      if (payload?.patchId && typeof this.db.getDeliveryOperation === 'function') {
+        const op = await this.db.getDeliveryOperation(job.tenantId, payload.patchId);
+        if (op && isTerminalDeliveryOperationStatus(op.status)) {
+          return false;
+        }
+      }
+    }
+
+    // 4. Confirmed terminal pre-remote validation errors
+    if (isConfirmedTerminalPreRemoteError(err)) {
+      return false;
+    }
+
+    return true;
   }
 
   /**
@@ -636,38 +1434,57 @@ export class WorkflowOrchestrator {
     const job = await this.db.claimNextJob(tenantId, this.workerId);
     if (!job) return null;
 
+    let result: unknown;
     try {
       switch (job.type) {
         case 'scan_dependencies': {
           const scanResult = await this.scanRepositoryWithDependencyMap(job.tenantId, job.repositoryId);
-          await this.db.completeJob(job.tenantId, job.id, {
+          result = {
             findingsCount: scanResult.findings.length,
             findings: scanResult.findings,
             scanResult,
-          });
+          };
           break;
         }
         case 'prove_fix': {
           const payload = job.payload as { findingId: string };
-          const result = await this.generateAndValidateFix(job.tenantId, payload.findingId);
-          await this.db.completeJob(job.tenantId, job.id, { patchId: result.patch.id, validationId: result.validation.id });
+          const fixResult = await this.generateAndValidateFix(job.tenantId, payload.findingId);
+          result = { patchId: fixResult.patch.id, validationId: fixResult.validation.id };
           break;
         }
         case 'deliver_pr': {
           const payload = job.payload as { patchId: string; userId: string };
           const pr = await this.deliverPullRequest(job.tenantId, payload.patchId, payload.userId);
-          await this.db.completeJob(job.tenantId, job.id, { prId: pr.id, prUrl: pr.githubPrUrl, prNumber: pr.githubPrNumber });
+          result = { prId: pr.id, prUrl: pr.githubPrUrl, prNumber: pr.githubPrNumber };
           break;
         }
-        default:
-          throw new Error(`Unknown job type: ${job.type}`);
+        default: {
+          const unknownErr = new Error(`Unknown job type: ${job.type}`) as Error & { code?: string };
+          unknownErr.code = 'UNKNOWN_JOB_TYPE';
+          throw unknownErr;
+        }
       }
-      return job;
     } catch (err) {
       const errorMsg = err instanceof Error ? err.message : String(err);
-      await this.db.failJob(job.tenantId, job.id, errorMsg, true);
+      const retryable = await this.isRetryableJobError(job, err);
+      try {
+        await this.db.failJob(job.tenantId, job.id, errorMsg, retryable, undefined, this.workerId);
+      } catch (failErr) {
+        if (!(failErr instanceof JobLeaseError || failErr instanceof JobTransitionError)) {
+          throw failErr;
+        }
+      }
       return job;
     }
+
+    try {
+      await this.db.completeJob(job.tenantId, job.id, result, this.workerId);
+    } catch (completeErr) {
+      if (!(completeErr instanceof JobLeaseError || completeErr instanceof JobTransitionError)) {
+        throw completeErr;
+      }
+    }
+    return job;
   }
 
 }

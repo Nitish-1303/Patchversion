@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { PRBot } from '../src/pr-bot/bot';
+import { generatePrIdentityMarker } from '../src/pr-bot/identity-marker';
 import { StateStore } from '../src/state/store';
 import { ChangeRecord, ImpactAnalysis, ProofArtifact } from '@patchversion/shared';
 
@@ -31,6 +32,17 @@ test('generated PR artifact and saved body clearly distinguish preparation from 
   const saved = fs.readdirSync(path.join(tmp, 'prs')).map(file =>
     JSON.parse(fs.readFileSync(path.join(tmp, 'prs', file), 'utf8')));
   expect(saved.some(record => record.body === pr.body)).toBe(true);
+});
+
+test('delivery identity embeds canonical TryPatchBay marker from trusted tenant/patch only', () => {
+  const pr = bot.preparePR(
+    change,
+    impact,
+    { ...proof, sandboxType: 'local-process' },
+    { tenantId: 'ten_prep', patchId: 'patch_prep' },
+  );
+  expect(pr.body).toContain(generatePrIdentityMarker('ten_prep', 'patch_prep'));
+  expect(pr.body).not.toContain(generatePrIdentityMarker('ten_other', 'patch_prep'));
 });
 
 test('generated issue artifact never claims an issue or PR was opened', () => {
