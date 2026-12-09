@@ -527,7 +527,12 @@ export class RuntimeBrokerServer {
     const auth = this.authorizeConnection(socket);
     if (!auth.ok) {
       try {
-        socket.end(`${JSON.stringify(errorResponse(auth.code, auth.message))}\n`);
+        // A refused peer must not hold a descriptor. Drain its side so EOF is observed,
+        // then close once the error line is flushed, with a bounded fallback.
+        socket.on('error', () => socket.destroy());
+        socket.resume();
+        socket.end(`${JSON.stringify(errorResponse(auth.code, auth.message))}\n`, () => socket.destroy());
+        socket.setTimeout(1_000, () => socket.destroy());
       } catch {
         socket.destroy();
       }
