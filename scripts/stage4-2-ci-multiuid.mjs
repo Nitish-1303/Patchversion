@@ -375,7 +375,15 @@ async function runCoreSuite(cliArgs) {
   const subgid = fs.readFileSync('/etc/subgid', 'utf8');
   const brokerSubuid = assertSubordinateIdAllocations(subuid, 'subuid');
   const brokerSubgid = assertSubordinateIdAllocations(subgid, 'subgid');
-  assert.deepStrictEqual(policy.controlPlaneSecretNames(process.env), []);
+  // GitHub-hosted runners export AZURE_EXTENSION_DIR (the az-cli extensions
+  // directory). It is a path, not a secret, but the provider-prefix rule in
+  // isControlPlaneSecretName matches it, so exempt exactly that name and keep
+  // failing on any other secret-shaped variable in the suite environment.
+  const RUNNER_BENIGN_ENV = new Set(['AZURE_EXTENSION_DIR']);
+  const ambientSecretNames = policy
+    .controlPlaneSecretNames(process.env)
+    .filter((key) => !RUNNER_BENIGN_ENV.has(key));
+  assert.deepStrictEqual(ambientSecretNames, [], `Unexpected secret-shaped environment variables: ${ambientSecretNames.join(',')}`);
   assert.strictEqual(providerAdapter.isQualifiedIsolationActive(), false);
   assert.strictEqual(isolationContract.RECORDED_IMAGE_DIGEST, null);
   record('PRE-04', true, {
@@ -383,6 +391,7 @@ async function runCoreSuite(cliArgs) {
     groupGid: 2100,
     brokerSubuid,
     brokerSubgid,
+    runnerEnvExempt: Object.keys(process.env).filter((key) => RUNNER_BENIGN_ENV.has(key)),
     qualifiedIsolation: false,
     recordedImageDigest: null,
   });
