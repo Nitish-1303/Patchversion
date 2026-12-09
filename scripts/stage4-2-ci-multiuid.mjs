@@ -728,7 +728,9 @@ async function runCoreSuite(cliArgs) {
     const wrongOwnerKey = path.join(keyFixDir, 'wrong-owner.pem');
     fs.copyFileSync(w1KeyPath, wrongOwnerKey);
     fs.chownSync(wrongOwnerKey, 2202, 2202);
-    fs.chmodSync(wrongOwnerKey, 0o400);
+    // World-readable so the open succeeds and the loader's ownership check is the refusal;
+    // 0400 would be denied by the kernel first and surface as WORKER_KEY_OPEN_FAILED.
+    fs.chmodSync(wrongOwnerKey, 0o444);
     const symDir = path.join(keyFixDir, 'symdir');
     fs.symlinkSync(path.join(KEYS_ROOT, 'worker-keys', 'w1'), symDir);
 
