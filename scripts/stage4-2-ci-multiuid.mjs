@@ -776,9 +776,19 @@ async function runCoreSuite(cliArgs) {
       const r = sendJsonRpc(RUNTIME_ROOT, 'tpb-rogue-member', socketPath, { method: 'probe', expectedImageDigest: TEST_DIGEST });
       assert.strictEqual(r.code, 'UNAUTHORIZED_UID');
     }
-    const afterBrokerFds = fs.readdirSync(`/proc/${brokerNodePid}/fd`).length;
-    assert.ok(afterBrokerFds <= beforeBrokerFds + 2, `Broker FD leak suspected: ${beforeBrokerFds} -> ${afterBrokerFds}`);
-    record('FD-01', true, { workerFds: JSON.parse(workerLoop.stdout), brokerFds: { before: beforeBrokerFds, after: afterBrokerFds } });
+    // Rejected connections are closed asynchronously, so poll briefly for the broker's fd table to settle
+    // instead of sampling it once the moment the last probe returns.
+    const FD_SETTLE_ATTEMPTS = 20;
+    const FD_SETTLE_INTERVAL_MS = 50;
+    let afterBrokerFds = fs.readdirSync(`/proc/${brokerNodePid}/fd`).length;
+    let fdSettlePolls = 0;
+    while (afterBrokerFds > beforeBrokerFds + 2 && fdSettlePolls < FD_SETTLE_ATTEMPTS) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, FD_SETTLE_INTERVAL_MS);
+      afterBrokerFds = fs.readdirSync(`/proc/${brokerNodePid}/fd`).length;
+      fdSettlePolls += 1;
+    }
+    assert.ok(afterBrokerFds <= beforeBrokerFds + 2, `Broker FD leak suspected: ${beforeBrokerFds} -> ${afterBrokerFds} after ${fdSettlePolls} settle polls`);
+    record('FD-01', true, { workerFds: JSON.parse(workerLoop.stdout), brokerFds: { before: beforeBrokerFds, after: afterBrokerFds, settlePolls: fdSettlePolls } });
 
     // PEER-02, PEER-03, PEER-04A, PEER-04B
     const rogue = sendJsonRpc(RUNTIME_ROOT, 'tpb-rogue-member', socketPath, { method: 'probe', expectedImageDigest: TEST_DIGEST });
